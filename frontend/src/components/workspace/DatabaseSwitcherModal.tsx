@@ -2,8 +2,9 @@ import React, { useState, useEffect, useRef } from 'react';
 import { domain } from '../../../wailsjs/go/models';
 import * as SchemaHandler from '../../../wailsjs/go/handlers/SchemaHandler';
 import * as ConnectionHandler from '../../../wailsjs/go/handlers/ConnectionHandler';
-import { Database, Search, Check, X, Loader2, Plus, ExternalLink } from 'lucide-react';
+import { Database, Search, Check, X, Loader2, Plus, ExternalLink, Trash2 } from 'lucide-react';
 import { CreateDatabaseModal } from './CreateDatabaseModal';
+import { DropDatabaseModal, isSystemDatabase } from './DropDatabaseModal';
 
 interface Props {
   isOpen: boolean;
@@ -12,6 +13,7 @@ interface Props {
   currentDatabase: string;
   onSelectDatabase: (dbName: string) => void;
   onOpenInNewTab?: (dbName: string) => void;
+  onDatabaseDropped?: (droppedDb: string, fallbackDb?: string) => void;
 }
 
 export const DatabaseSwitcherModal: React.FC<Props> = ({
@@ -21,6 +23,7 @@ export const DatabaseSwitcherModal: React.FC<Props> = ({
   currentDatabase,
   onSelectDatabase,
   onOpenInNewTab,
+  onDatabaseDropped,
 }) => {
   const [databases, setDatabases] = useState<string[]>([]);
   const [search, setSearch] = useState('');
@@ -28,25 +31,29 @@ export const DatabaseSwitcherModal: React.FC<Props> = ({
   const [isLoading, setIsLoading] = useState(false);
   const [isSwitching, setIsSwitching] = useState(false);
   const [isCreateOpen, setIsCreateOpen] = useState(false);
+  const [dropTarget, setDropTarget] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+
+  const loadDatabases = () => {
+    setIsLoading(true);
+    SchemaHandler.GetDatabases(session.sessionId)
+      .then(dbs => {
+        setDatabases(dbs || []);
+        const currentIdx = dbs?.findIndex(d => d === currentDatabase);
+        if (currentIdx !== undefined && currentIdx >= 0) {
+          setSelectedIndex(currentIdx);
+        }
+      })
+      .catch(console.error)
+      .finally(() => setIsLoading(false));
+  };
 
   useEffect(() => {
     if (isOpen) {
       setSearch('');
       setSelectedIndex(0);
-      setIsLoading(true);
       setTimeout(() => inputRef.current?.focus(), 50);
-
-      SchemaHandler.GetDatabases(session.sessionId)
-        .then(dbs => {
-          setDatabases(dbs || []);
-          const currentIdx = dbs?.findIndex(d => d === currentDatabase);
-          if (currentIdx !== undefined && currentIdx >= 0) {
-            setSelectedIndex(currentIdx);
-          }
-        })
-        .catch(console.error)
-        .finally(() => setIsLoading(false));
+      loadDatabases();
     }
   }, [isOpen, session.sessionId, currentDatabase]);
 
@@ -185,6 +192,23 @@ export const DatabaseSwitcherModal: React.FC<Props> = ({
                           <ExternalLink className="w-3.5 h-3.5" />
                         </button>
                       )}
+                      {!isSystemDatabase(session.driver, db) && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setDropTarget(db);
+                          }}
+                          className={`p-1 rounded opacity-0 group-hover:opacity-100 transition ${
+                            isSelected
+                              ? 'hover:bg-rose-600 text-white'
+                              : 'hover:bg-rose-950/60 text-gray-400 hover:text-rose-400'
+                          }`}
+                          title={`Drop Database "${db}"`}
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </div>
                   </div>
                 );
@@ -208,6 +232,19 @@ export const DatabaseSwitcherModal: React.FC<Props> = ({
         onSuccess={(newDb) => {
           onSelectDatabase(newDb);
           onClose();
+        }}
+      />
+
+      <DropDatabaseModal
+        isOpen={!!dropTarget}
+        onClose={() => setDropTarget(null)}
+        session={session}
+        databaseName={dropTarget || ''}
+        currentDatabase={currentDatabase}
+        availableDatabases={databases}
+        onSuccess={(droppedDb, fallbackDb) => {
+          setDatabases(prev => prev.filter(d => d !== droppedDb));
+          onDatabaseDropped?.(droppedDb, fallbackDb);
         }}
       />
     </>

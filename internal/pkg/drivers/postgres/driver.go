@@ -20,6 +20,7 @@ import (
 
 	"godbplus/internal/domain"
 	"godbplus/internal/pkg/drivers"
+	"godbplus/internal/pkg/sqlutil"
 	"godbplus/internal/pkg/sshtunnel"
 
 	"github.com/jackc/pgx/v5/pgtype"
@@ -589,20 +590,23 @@ func (d *PostgresDriver) ExecuteQuery(ctx context.Context, query string) ([]doma
 	defer rows.Close()
 
 	fds := rows.FieldDescriptions()
-	colNames := make([]string, len(fds))
+	rawColNames := make([]string, len(fds))
+	for i, fd := range fds {
+		rawColNames[i] = string(fd.Name)
+	}
+	colNames := sqlutil.DeduplicateColumnNames(rawColNames)
 	colMetas := make([]domain.ColumnMetadata, len(fds))
 	colTypes := make([]string, len(fds))
 	typeMap := pgtype.NewMap()
 
 	for i, fd := range fds {
-		colNames[i] = string(fd.Name)
 		typeName := ""
 		if dt, ok := typeMap.TypeForOID(fd.DataTypeOID); ok {
 			typeName = dt.Name
 		}
 		colTypes[i] = typeName
 		colMetas[i] = domain.ColumnMetadata{
-			Name:         string(fd.Name),
+			Name:         colNames[i],
 			DatabaseType: typeName,
 		}
 	}

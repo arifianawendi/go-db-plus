@@ -26,7 +26,7 @@ export const AboutModal: React.FC<Props> = ({ isOpen, onClose }) => {
                 <span>GoDBPlus</span>
                 <span className="text-[10px] uppercase font-mono px-1.5 py-0.5 rounded bg-blue-500/20 text-blue-400 font-semibold">Pro</span>
               </div>
-              <div className="text-[11px] text-gray-400 font-mono">v1.6.0 (Darwin arm64)</div>
+              <div className="text-[11px] text-gray-400 font-mono">v1.6.1</div>
             </div>
           </div>
           <button

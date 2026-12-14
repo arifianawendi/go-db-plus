@@ -733,6 +733,26 @@ export const Workspace: React.FC<Props> = ({
         currentDatabase={currentDatabase || session.database}
         onSelectDatabase={handleSelectDatabase}
         onOpenInNewTab={(newDb) => onOpenDatabaseInNewTab?.(session.sessionId, newDb)}
+        onDatabaseDropped={(droppedDb, fallbackDb) => {
+          if (fallbackDb) {
+            session.database = fallbackDb;
+            setCurrentDatabase(fallbackDb);
+            if (session.driver === 'postgres') {
+              setCurrentSchema('public');
+            } else {
+              session.schema = fallbackDb;
+              setCurrentSchema(fallbackDb);
+            }
+            onUpdateSessionDatabase?.(session.sessionId, fallbackDb);
+          }
+          if (session.driver !== 'postgres') {
+            setTabs(prev => prev.filter(t => !(t.type === 'table' && t.schema === droppedDb)));
+          } else if (fallbackDb) {
+            setTabs(prev => prev.filter(t => t.type !== 'table'));
+          }
+          window.dispatchEvent(new CustomEvent('db:reconnected', { detail: session.sessionId }));
+          showToast(`Database "${droppedDb}" dropped`);
+        }}
       />
 
       <BackupRestoreModal

@@ -26,6 +26,36 @@ interface DbUser {
   canLogin?: boolean;
 }
 
+interface PgDbPrivilege {
+  databaseName: string;
+  isOwner: boolean;
+  canConnect: boolean;
+  canCreate: boolean;
+  canTemp: boolean;
+}
+
+interface PgTablePrivilege {
+  schema: string;
+  tableName: string;
+  privileges: string[];
+}
+
+interface PgRoleMeta {
+  isSuper: boolean;
+  canCreateDb: boolean;
+  canCreateRole: boolean;
+  canLogin: boolean;
+  bypassRls: boolean;
+  memberOf: string[];
+}
+
+interface MysqlGrantEntry {
+  scope: string;
+  privileges: string[];
+  withGrantOption: boolean;
+  raw: string;
+}
+
 interface Props {
   isOpen: boolean;
   onClose: () => void;
@@ -78,6 +108,15 @@ export const UserManagerModal: React.FC<Props> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
+  // Current user privileges inspection state
+  const [isLoadingPrivs, setIsLoadingPrivs] = useState(false);
+  const [privError, setPrivError] = useState<string | null>(null);
+  const [pgRoleMeta, setPgRoleMeta] = useState<PgRoleMeta | null>(null);
+  const [pgDbPrivs, setPgDbPrivs] = useState<PgDbPrivilege[]>([]);
+  const [pgTablePrivs, setPgTablePrivs] = useState<PgTablePrivilege[]>([]);
+  const [mysqlGrants, setMysqlGrants] = useState<MysqlGrantEntry[]>([]);
+  const [showRawGrants, setShowRawGrants] = useState(false);
+
   // Fetch users on open
   const loadUsers = async () => {
     setIsLoading(true);
@@ -128,6 +167,168 @@ export const UserManagerModal: React.FC<Props> = ({
 
   if (!isOpen) return null;
 
+  const loadUserPrivileges = async (u: DbUser) => {
+    setIsLoadingPrivs(true);
+    setPrivError(null);
+    const activeDB = currentDatabase || session.database;
+    const activeSchema = currentSchema || 'public';
+
+    try {
+      if (isPG) {
+        const escUser = u.username.replace(/'/g, "''");
+        const roleQuery = `
+          SELECT r.rolsuper, r.rolcreatedb, r.rolcreaterole, r.rolcanlogin, r.rolbypassrls,
+                 COALESCE(ARRAY_TO_STRING(ARRAY(
+                   SELECT m.rolname FROM pg_auth_members am
+                   JOIN pg_roles m ON m.oid = am.roleid
+                   WHERE am.member = r.oid
+                   ORDER BY m.rolname
+                 ), ','), '') AS member_of
+          FROM pg_roles r WHERE r.rolname = '${escUser}';
+        `;
+        const dbPrivQuery = `
+          SELECT d.datname AS database_name,
+                 pg_get_userbyid(d.datdba) = '${escUser}' AS is_owner,
+                 has_database_privilege('${escUser}', d.datname, 'CONNECT') AS can_connect,
+                 has_database_privilege('${escUser}', d.datname, 'CREATE') AS can_create,
+                 has_database_privilege('${escUser}', d.datname, 'TEMP') AS can_temp
+          FROM pg_database d
+          WHERE d.datistemplate = false
+          ORDER BY d.datname ASC;
+        `;
+        const tblPrivQuery = `
+          SELECT table_schema, table_name, STRING_AGG(privilege_type, ', ' ORDER BY privilege_type) AS privileges
+          FROM information_schema.table_privileges
+          WHERE grantee = '${escUser}'
+            AND table_schema NOT IN ('pg_catalog', 'information_schema')
+          GROUP BY table_schema, table_name
+          ORDER BY table_schema, table_name
+          LIMIT 200;
+        `;
+
+        const [roleRes, dbRes, tblRes] = await Promise.all([
+          QueryHandler.ExecuteQuery(session.sessionId, roleQuery),
+          QueryHandler.ExecuteQuery(session.sessionId, dbPrivQuery),
+          QueryHandler.ExecuteQuery(session.sessionId, tblPrivQuery),
+        ]);
+
+        if (roleRes?.[0]?.rows?.[0]) {
+          const r = roleRes[0].rows[0];
+          const memberStr = String(r['member_of'] || '').trim();
+          const meta: PgRoleMeta = {
+            isSuper: Boolean(r['rolsuper']),
+            canCreateDb: Boolean(r['rolcreatedb']),
+            canCreateRole: Boolean(r['rolcreaterole']),
+            canLogin: Boolean(r['rolcanlogin']),
+            bypassRls: Boolean(r['rolbypassrls']),
+            memberOf: memberStr ? memberStr.split(',').filter(Boolean) : [],
+          };
+          setPgRoleMeta(meta);
+          setIsSuperuser(meta.isSuper);
+          setCanCreateDB(meta.canCreateDb);
+        } else {
+          setPgRoleMeta(null);
+        }
+
+        if (dbRes?.[0]?.rows) {
+          setPgDbPrivs(
+            dbRes[0].rows.map(r => ({
+              databaseName: String(r['database_name'] || ''),
+              isOwner: Boolean(r['is_owner']),
+              canConnect: Boolean(r['can_connect']),
+              canCreate: Boolean(r['can_create']),
+              canTemp: Boolean(r['can_temp']),
+            }))
+          );
+        } else {
+          setPgDbPrivs([]);
+        }
+
+        if (tblRes?.[0]?.rows) {
+          const parsedTbls: PgTablePrivilege[] = tblRes[0].rows.map(r => ({
+            schema: String(r['table_schema'] || ''),
+            tableName: String(r['table_name'] || ''),
+            privileges: String(r['privileges'] || '')
+              .split(',')
+              .map(s => s.trim().toUpperCase())
+              .filter(Boolean),
+          }));
+          setPgTablePrivs(parsedTbls);
+
+          const schemaPrivSet = new Set<string>();
+          parsedTbls
+            .filter(t => t.schema === activeSchema)
+            .forEach(t => t.privileges.forEach(p => schemaPrivSet.add(p)));
+          if (schemaPrivSet.size > 0) {
+            setSelectedPrivileges(
+              new Set(Array.from(schemaPrivSet).filter(p => COMMON_PRIVILEGES.some(cp => cp.key === p)))
+            );
+          }
+        } else {
+          setPgTablePrivs([]);
+        }
+      } else {
+        const escUser = u.username.replace(/'/g, "\\'");
+        const escHost = (u.host || '%').replace(/'/g, "\\'");
+        const res = await QueryHandler.ExecuteQuery(
+          session.sessionId,
+          `SHOW GRANTS FOR '${escUser}'@'${escHost}';`
+        );
+        if (res?.[0]?.error) {
+          throw new Error(res[0].error);
+        }
+        const entries: MysqlGrantEntry[] = [];
+        let hasGlobalAll = false;
+        const activeDbPrivs = new Set<string>();
+
+        if (res?.[0]?.rows) {
+          res[0].rows.forEach(row => {
+            const raw = String(Object.values(row)[0] || '').trim();
+            if (!raw) return;
+            const match = raw.match(/^GRANT\s+(.+?)\s+ON\s+(.+?)\s+TO\s+/i);
+            const privStr = match ? match[1] : raw;
+            const scopeStr = match ? match[2] : '*.*';
+            const withGrantOption = /\bWITH\s+GRANT\s+OPTION\b/i.test(raw);
+            const privileges = privStr
+              .split(',')
+              .map(p => p.trim().toUpperCase())
+              .filter(Boolean);
+
+            entries.push({ scope: scopeStr, privileges, withGrantOption, raw });
+
+            const normalizedScope = scopeStr.replace(/`/g, '');
+            if (normalizedScope === '*.*' && privileges.includes('ALL PRIVILEGES')) {
+              hasGlobalAll = true;
+            }
+            if (normalizedScope === '*.*' || normalizedScope === `${activeDB}.*`) {
+              if (privileges.includes('ALL PRIVILEGES')) {
+                COMMON_PRIVILEGES.forEach(cp => activeDbPrivs.add(cp.key));
+              } else {
+                privileges.forEach(p => {
+                  if (COMMON_PRIVILEGES.some(cp => cp.key === p)) activeDbPrivs.add(p);
+                });
+              }
+            }
+          });
+        }
+
+        setMysqlGrants(entries);
+        setIsSuperuser(hasGlobalAll);
+        if (activeDbPrivs.size > 0) {
+          setSelectedPrivileges(activeDbPrivs);
+        }
+      }
+    } catch (err: any) {
+      setPrivError(err?.message || String(err));
+      setPgRoleMeta(null);
+      setPgDbPrivs([]);
+      setPgTablePrivs([]);
+      setMysqlGrants([]);
+    } finally {
+      setIsLoadingPrivs(false);
+    }
+  };
+
   const handleSelectUser = (u: DbUser) => {
     setSelectedUser(u);
     setIsCreatingNew(false);
@@ -135,8 +336,10 @@ export const UserManagerModal: React.FC<Props> = ({
     setFormHost(u.host || '%');
     setFormPassword('');
     setIsSuperuser(!!u.isSuper);
+    setCanCreateDB(false);
     setErrorMsg(null);
     setSuccessMsg(null);
+    loadUserPrivileges(u);
   };
 
   const handleStartCreateNew = () => {
@@ -275,6 +478,9 @@ export const UserManagerModal: React.FC<Props> = ({
       }
       setSuccessMsg(isCreatingNew ? 'User created successfully!' : 'User updated successfully!');
       await loadUsers();
+      if (!isCreatingNew && selectedUser) {
+        await loadUserPrivileges(selectedUser);
+      }
       setIsCreatingNew(false);
       setFormPassword('');
     } catch (err: any) {
@@ -597,6 +803,155 @@ export const UserManagerModal: React.FC<Props> = ({
                 })}
               </div>
             </div>
+
+            {/* Current Granted Privileges Inspector */}
+            {!isCreatingNew && selectedUser && (
+              <div className="p-4 rounded-xl bg-[#181b1f] border border-[#2c313a] space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-gray-300 flex items-center space-x-2">
+                    <Shield className="w-3.5 h-3.5 text-emerald-400" />
+                    <span>Current Database Privileges</span>
+                  </span>
+                  <div className="flex items-center space-x-2">
+                    {!isPG && mysqlGrants.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowRawGrants(prev => !prev)}
+                        className="px-2 py-1 rounded bg-[#20242b] hover:bg-[#282c34] text-[10px] text-gray-300 border border-[#2c313a] transition"
+                      >
+                        {showRawGrants ? 'Structured' : 'Raw SQL'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => loadUserPrivileges(selectedUser)}
+                      disabled={isLoadingPrivs}
+                      className="p-1 rounded bg-[#20242b] hover:bg-[#282c34] text-gray-400 hover:text-white border border-[#2c313a] transition disabled:opacity-50"
+                      title="Refresh Privileges"
+                    >
+                      <RotateCcw className={`w-3.5 h-3.5 ${isLoadingPrivs ? 'animate-spin text-blue-400' : ''}`} />
+                    </button>
+                  </div>
+                </div>
+
+                {privError ? (
+                  <div className="p-2.5 rounded-lg bg-rose-950/60 border border-rose-800/70 text-rose-300 text-[11px] font-mono">
+                    {privError}
+                  </div>
+                ) : isLoadingPrivs ? (
+                  <div className="text-center py-4 text-xs text-gray-500">Inspecting privileges...</div>
+                ) : isPG ? (
+                  <div className="space-y-3">
+                    {pgRoleMeta && (
+                      <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono">
+                        {pgRoleMeta.isSuper && <span className="px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30">SUPERUSER</span>}
+                        {pgRoleMeta.canCreateDb && <span className="px-2 py-0.5 rounded bg-blue-500/20 text-blue-300 border border-blue-500/30">CREATEDB</span>}
+                        {pgRoleMeta.canCreateRole && <span className="px-2 py-0.5 rounded bg-purple-500/20 text-purple-300 border border-purple-500/30">CREATEROLE</span>}
+                        {pgRoleMeta.bypassRls && <span className="px-2 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/30">BYPASSRLS</span>}
+                        {pgRoleMeta.memberOf.map(role => (
+                          <span key={role} className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                            MEMBER OF: {role}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
+                    {pgDbPrivs.length > 0 && (
+                      <div className="max-h-40 overflow-auto rounded-lg border border-[#2c313a]">
+                        <table className="w-full text-left font-mono text-[11px]">
+                          <thead className="bg-[#141619] text-gray-400 border-b border-[#2c313a] sticky top-0">
+                            <tr>
+                              <th className="px-2.5 py-1.5">Database</th>
+                              <th className="px-2.5 py-1.5 text-center">Owner</th>
+                              <th className="px-2.5 py-1.5 text-center">Connect</th>
+                              <th className="px-2.5 py-1.5 text-center">Create</th>
+                              <th className="px-2.5 py-1.5 text-center">Temp</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-[#24272e] bg-[#121417]">
+                            {pgDbPrivs.map(dbp => (
+                              <tr key={dbp.databaseName} className="hover:bg-[#1a1d22]">
+                                <td className="px-2.5 py-1 text-gray-200">{dbp.databaseName}</td>
+                                <td className="px-2.5 py-1 text-center">{dbp.isOwner ? <span className="text-amber-400">YES</span> : <span className="text-gray-600">-</span>}</td>
+                                <td className="px-2.5 py-1 text-center">{dbp.canConnect ? <span className="text-emerald-400">YES</span> : <span className="text-gray-600">-</span>}</td>
+                                <td className="px-2.5 py-1 text-center">{dbp.canCreate ? <span className="text-blue-400">YES</span> : <span className="text-gray-600">-</span>}</td>
+                                <td className="px-2.5 py-1 text-center">{dbp.canTemp ? <span className="text-gray-300">YES</span> : <span className="text-gray-600">-</span>}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+
+                    {pgTablePrivs.length > 0 ? (
+                      <div className="max-h-44 overflow-auto rounded-lg border border-[#2c313a]">
+                        <table className="w-full text-left font-mono text-[11px]">
+                          <thead className="bg-[#141619] text-gray-400 border-b border-[#2c313a] sticky top-0">
+                            <tr>
+                              <th className="px-2.5 py-1.5">Table ({currentDatabase || session.database})</th>
+                              <th className="px-2.5 py-1.5">Privileges</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-[#24272e] bg-[#121417]">
+                            {pgTablePrivs.map(tp => (
+                              <tr key={`${tp.schema}.${tp.tableName}`} className="hover:bg-[#1a1d22]">
+                                <td className="px-2.5 py-1 text-gray-200">{tp.schema}.{tp.tableName}</td>
+                                <td className="px-2.5 py-1">
+                                  <div className="flex flex-wrap gap-1">
+                                    {tp.privileges.map(p => (
+                                      <span key={p} className="px-1.5 py-0.2 rounded bg-blue-500/15 text-blue-300 text-[10px]">{p}</span>
+                                    ))}
+                                  </div>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    ) : (
+                      <div className="text-[11px] text-gray-500 font-mono">
+                        No explicit table-level grants in "{currentDatabase || session.database}".
+                      </div>
+                    )}
+                  </div>
+                ) : mysqlGrants.length === 0 ? (
+                  <div className="text-[11px] text-gray-500 font-mono">No grants returned for this user.</div>
+                ) : showRawGrants ? (
+                  <pre className="p-2.5 rounded-lg bg-[#0f1114] border border-[#2c313a] font-mono text-[11px] text-emerald-300 overflow-auto max-h-48 whitespace-pre-wrap select-text">
+                    {mysqlGrants.map(g => g.raw).join('\n')}
+                  </pre>
+                ) : (
+                  <div className="max-h-48 overflow-auto rounded-lg border border-[#2c313a]">
+                    <table className="w-full text-left font-mono text-[11px]">
+                      <thead className="bg-[#141619] text-gray-400 border-b border-[#2c313a] sticky top-0">
+                        <tr>
+                          <th className="px-2.5 py-1.5">Scope</th>
+                          <th className="px-2.5 py-1.5">Privileges</th>
+                          <th className="px-2.5 py-1.5 text-center">Grant Option</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#24272e] bg-[#121417]">
+                        {mysqlGrants.map((g, i) => (
+                          <tr key={`${g.scope}_${i}`} className="hover:bg-[#1a1d22]">
+                            <td className="px-2.5 py-1.5 text-gray-200 whitespace-nowrap">{g.scope}</td>
+                            <td className="px-2.5 py-1.5">
+                              <div className="flex flex-wrap gap-1">
+                                {g.privileges.map(p => (
+                                  <span key={p} className="px-1.5 py-0.2 rounded bg-blue-500/15 text-blue-300 text-[10px]">{p}</span>
+                                ))}
+                              </div>
+                            </td>
+                            <td className="px-2.5 py-1.5 text-center">
+                              {g.withGrantOption ? <span className="text-amber-400">YES</span> : <span className="text-gray-600">-</span>}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Live SQL Preview Toggle */}
             {showSqlPreview && (

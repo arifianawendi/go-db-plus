@@ -72,8 +72,11 @@ export const QueryEditor: React.FC<Props> = ({
   const [schemaCompletion, setSchemaCompletion] = useState<Record<string, string[]>>({});
 
   // Row selection and context menu state
-  const [selectedRowIdx, setSelectedRowIdx] = useState<number | null>(null);
+  const [selectedRowIndices, setSelectedRowIndices] = useState<Set<number>>(new Set());
+  const [lastSelectedRowIdx, setLastSelectedRowIdx] = useState<number | null>(null);
+  const [resultVersion, setResultVersion] = useState(0);
   const [contextMenu, setContextMenu] = useState<ContextMenuPosition | null>(null);
+  const selectAllCheckboxRef = useRef<HTMLInputElement>(null);
 
   // Staged deletions for query results (row indices marked for deletion)
   const [deletedRowIndices, setDeletedRowIndices] = useState<Set<number>>(new Set());
@@ -128,8 +131,10 @@ export const QueryEditor: React.FC<Props> = ({
       const res = await QueryHandler.ExecuteQuery(session.sessionId, queryToRun);
       const finalRes = res || [];
       setResults(finalRes);
+      setResultVersion(v => v + 1);
       setActiveResultTab(0);
-      setSelectedRowIdx(null);
+      setSelectedRowIndices(new Set());
+      setLastSelectedRowIdx(null);
       onResultsChange?.(finalRes, 0);
     } catch (err: any) {
       const errRes = [{
@@ -142,8 +147,10 @@ export const QueryEditor: React.FC<Props> = ({
         error: err?.message || String(err),
       } as any];
       setResults(errRes);
+      setResultVersion(v => v + 1);
       setActiveResultTab(0);
-      setSelectedRowIdx(null);
+      setSelectedRowIndices(new Set());
+      setLastSelectedRowIdx(null);
       onResultsChange?.(errRes, 0);
     } finally {
       setIsRunning(false);
@@ -151,7 +158,7 @@ export const QueryEditor: React.FC<Props> = ({
   };
 
   const activeResult = results[activeResultTab];
-  const selectedRow = selectedRowIdx !== null && activeResult?.rows ? activeResult.rows[selectedRowIdx] : null;
+  const selectedRow = lastSelectedRowIdx !== null && activeResult?.rows ? activeResult.rows[lastSelectedRowIdx] : null;
   const inspectorColumns = useMemo(() => {
     return activeResult?.columns ? activeResult.columns.map(c => c.name) : [];
   }, [activeResult]);
@@ -217,12 +224,14 @@ export const QueryEditor: React.FC<Props> = ({
     return { schema: foundTables[0].schema, table: foundTables[0].table };
   };
 
-  // Foreign key mapping for active query result
+  // Foreign key & primary key mapping for active query result
   const [fkMap, setFkMap] = useState<Map<string, domain.ForeignKeyInfo>>(new Map());
+  const [primaryKeyCols, setPrimaryKeyCols] = useState<string[]>([]);
 
   useEffect(() => {
     if (!activeResult || !activeResult.columns || activeResult.columns.length === 0) {
       setFkMap(new Map());
+      setPrimaryKeyCols([]);
       return;
     }
     const target = detectTargetTableInfo();
@@ -239,12 +248,15 @@ export const QueryEditor: React.FC<Props> = ({
             });
           }
           setFkMap(map);
+          setPrimaryKeyCols(struct?.columns ? struct.columns.filter(c => c.isPrimaryKey).map(c => c.name) : []);
         })
         .catch(() => {
           setFkMap(new Map());
+          setPrimaryKeyCols([]);
         });
     } else {
       setFkMap(new Map());
+      setPrimaryKeyCols([]);
     }
   }, [activeResult, schema, session.sessionId, session.driver, session.schema, session.database, code]);
 
@@ -286,7 +298,10 @@ export const QueryEditor: React.FC<Props> = ({
   const handleCellContextMenu = (e: React.MouseEvent, rowIdx: number, col: domain.ColumnMetadata, val: any) => {
     e.preventDefault();
     e.stopPropagation();
-    setSelectedRowIdx(rowIdx);
+    if (!selectedRowIndices.has(rowIdx)) {
+      setSelectedRowIndices(new Set([rowIdx]));
+    }
+    setLastSelectedRowIdx(rowIdx);
     setContextMenu({
       x: e.clientX,
       y: e.clientY,
@@ -314,16 +329,77 @@ export const QueryEditor: React.FC<Props> = ({
     setContextMenu(null);
   };
 
-  // Toggle mark row for deletion
-  const handleToggleDeleteSelectedRow = () => {
-    if (selectedRowIdx === null || !activeResult?.rows) return;
+  const handleRowSelect = (rowIdx: number, e: React.MouseEvent) => {
+    if (e.shiftKey && lastSelectedRowIdx !== null) {
+      const start = Math.min(lastSelectedRowIdx, rowIdx);
+      const end = Math.max(lastSelectedRowIdx, rowIdx);
+      const next = new Set(e.metaKey || e.ctrlKey ? selectedRowIndices : []);
+      for (let i = start; i <= end; i++) {
+        next.add(i);
+      }
+      setSelectedRowIndices(next);
+      setLastSelectedRowIdx(rowIdx);
+      return;
+    }
+
+    if (e.metaKey || e.ctrlKey) {
+      setSelectedRowIndices(prev => {
+        const next = new Set(prev);
+        if (next.has(rowIdx)) {
+          next.delete(rowIdx);
+        } else {
+          next.add(rowIdx);
+        }
+        return next;
+      });
+      setLastSelectedRowIdx(rowIdx);
+      return;
+    }
+
+    setSelectedRowIndices(new Set([rowIdx]));
+    setLastSelectedRowIdx(rowIdx);
+  };
+
+  const handleToggleRowCheckbox = (rowIdx: number, e: React.MouseEvent) => {
+    e.stopPropagation();
+    setSelectedRowIndices(prev => {
+      const next = new Set(prev);
+      if (next.has(rowIdx)) {
+        next.delete(rowIdx);
+      } else {
+        next.add(rowIdx);
+      }
+      return next;
+    });
+    setLastSelectedRowIdx(rowIdx);
+  };
+
+  const handleToggleSelectAllRows = () => {
+    const total = activeResult?.rows?.length ?? 0;
+    if (total === 0) return;
+    if (selectedRowIndices.size === total) {
+      setSelectedRowIndices(new Set());
+    } else {
+      const all = new Set<number>();
+      for (let i = 0; i < total; i++) all.add(i);
+      setSelectedRowIndices(all);
+    }
+  };
+
+  // Toggle mark selected rows for deletion
+  const handleToggleDeleteSelectedRows = () => {
+    if (selectedRowIndices.size === 0 || !activeResult?.rows) return;
     setDeletedRowIndices(prev => {
       const next = new Set(prev);
-      if (next.has(selectedRowIdx)) {
-        next.delete(selectedRowIdx);
-      } else {
-        next.add(selectedRowIdx);
-      }
+      const selectedList = Array.from(selectedRowIndices);
+      const allAlreadyMarked = selectedList.every(idx => next.has(idx));
+      selectedList.forEach(idx => {
+        if (allAlreadyMarked) {
+          next.delete(idx);
+        } else {
+          next.add(idx);
+        }
+      });
       return next;
     });
   };
@@ -347,10 +423,17 @@ export const QueryEditor: React.FC<Props> = ({
 
       const mutations: domain.RowMutation[] = [];
 
-      // 1. Process deletes
-      deletedRowIndices.forEach(rowIdx => {
-        const row = activeResult.rows[rowIdx];
-        if (!row) return;
+      const buildRowPrimaryKeys = (row: Record<string, any>, rowIdx: number) => {
+        const realPksPresent = primaryKeyCols.length > 0 && primaryKeyCols.every(pk => row[pk] !== undefined);
+        if (realPksPresent) {
+          const pks: Record<string, any> = {};
+          primaryKeyCols.forEach(pk => {
+            const editKey = `${activeResultTab}_${rowIdx}_${pk}`;
+            const orig = editedCells.get(editKey)?.originalVal;
+            pks[pk] = orig !== undefined ? orig : row[pk];
+          });
+          return { pkCols: primaryKeyCols, pks };
+        }
 
         const pkCol = Object.keys(row).find(k => k.toLowerCase() === 'id') ||
           Object.keys(row).find(k => k.toLowerCase() === `${targetTable.toLowerCase().replace(/s$/, '')}_id`) ||
@@ -368,12 +451,21 @@ export const QueryEditor: React.FC<Props> = ({
             pks[c.name] = orig !== undefined ? orig : row[c.name];
           });
         }
+        return { pkCols: [pkCol || 'id'], pks };
+      };
+
+      // 1. Process deletes
+      deletedRowIndices.forEach(rowIdx => {
+        const row = activeResult.rows[rowIdx];
+        if (!row) return;
+
+        const { pkCols, pks } = buildRowPrimaryKeys(row, rowIdx);
 
         mutations.push(new domain.RowMutation({
           type: 'delete',
           table: targetTable,
           schema: targetSchema,
-          primaryKeyColumns: [pkCol || 'id'],
+          primaryKeyColumns: pkCols,
           primaryKeys: pks,
           values: {},
           originalValues: { ...row },
@@ -393,28 +485,13 @@ export const QueryEditor: React.FC<Props> = ({
         const row = activeResult.rows[rowIdx];
         if (!row) return;
 
-        const pkCol = Object.keys(row).find(k => k.toLowerCase() === 'id') ||
-          Object.keys(row).find(k => k.toLowerCase() === `${targetTable.toLowerCase().replace(/s$/, '')}_id`) ||
-          activeResult.columns[0]?.name;
-
-        const pks: Record<string, any> = {};
-        if (pkCol && row[pkCol] !== undefined) {
-          const editKey = `${activeResultTab}_${rowIdx}_${pkCol}`;
-          const orig = editedCells.get(editKey)?.originalVal;
-          pks[pkCol] = orig !== undefined ? orig : row[pkCol];
-        } else {
-          activeResult.columns.forEach(c => {
-            const editKey = `${activeResultTab}_${rowIdx}_${c.name}`;
-            const orig = editedCells.get(editKey)?.originalVal;
-            pks[c.name] = orig !== undefined ? orig : row[c.name];
-          });
-        }
+        const { pkCols, pks } = buildRowPrimaryKeys(row, rowIdx);
 
         mutations.push(new domain.RowMutation({
           type: 'update',
           table: targetTable,
           schema: targetSchema,
-          primaryKeyColumns: [pkCol || 'id'],
+          primaryKeyColumns: pkCols,
           primaryKeys: pks,
           values: vals,
           originalValues: { ...row },
@@ -441,7 +518,8 @@ export const QueryEditor: React.FC<Props> = ({
 
       setDeletedRowIndices(new Set());
       setEditedCells(new Map());
-      setSelectedRowIdx(null);
+      setSelectedRowIndices(new Set());
+      setLastSelectedRowIdx(null);
       setEditSuccessMsg(`Committed ${mutations.length} change(s) to ${targetSchema}.${targetTable}!`);
       setTimeout(() => setEditSuccessMsg(null), 3000);
     } catch (err: any) {
@@ -494,9 +572,9 @@ export const QueryEditor: React.FC<Props> = ({
           setIsSaveQueryModalOpen(true);
         }
       } else if ((e.key === 'Delete' || e.key === 'Backspace') && !isInput && !isCodeMirror) {
-        if (selectedRowIdx !== null && activeResult?.rows) {
+        if (selectedRowIndices.size > 0 && activeResult?.rows) {
           e.preventDefault();
-          handleToggleDeleteSelectedRow();
+          handleToggleDeleteSelectedRows();
         }
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'l') {
         e.preventDefault();
@@ -505,7 +583,7 @@ export const QueryEditor: React.FC<Props> = ({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [editedCells, deletedRowIndices, selectedRowIdx, activeResult, code]);
+  }, [editedCells, deletedRowIndices, selectedRowIndices, activeResult, code]);
 
   const handleExecuteRef = useRef(handleExecute);
   useEffect(() => {
@@ -578,6 +656,22 @@ export const QueryEditor: React.FC<Props> = ({
   const totalSize = rowVirtualizer.getTotalSize();
   const paddingTop = virtualRows.length > 0 ? virtualRows[0].start : 0;
   const paddingBottom = virtualRows.length > 0 ? totalSize - virtualRows[virtualRows.length - 1].end : 0;
+
+  useEffect(() => {
+    if (tableContainerRef.current) {
+      tableContainerRef.current.scrollTop = 0;
+      tableContainerRef.current.scrollLeft = 0;
+    }
+    rowVirtualizer.scrollToOffset(0);
+  }, [resultVersion, activeResultTab]);
+
+  useEffect(() => {
+    if (selectAllCheckboxRef.current) {
+      const total = activeResult?.rows?.length ?? 0;
+      selectAllCheckboxRef.current.indeterminate =
+        selectedRowIndices.size > 0 && selectedRowIndices.size < total;
+    }
+  }, [selectedRowIndices, activeResult]);
 
   return (
     <div className="flex-1 flex flex-col h-full bg-[#131518] text-[#abb2bf] select-none text-xs overflow-hidden">
@@ -708,7 +802,8 @@ export const QueryEditor: React.FC<Props> = ({
                   key={idx}
                   onClick={() => {
                     setActiveResultTab(idx);
-                    setSelectedRowIdx(null);
+                    setSelectedRowIndices(new Set());
+                    setLastSelectedRowIdx(null);
                     onResultsChange?.(results, idx);
                   }}
                   className={`py-2 px-3 text-xs font-medium border-b-2 transition flex items-center space-x-2 ${
@@ -746,18 +841,19 @@ export const QueryEditor: React.FC<Props> = ({
                 </span>
               )}
 
-              {/* Delete selected row button */}
-              {activeResult && activeResult.rows && activeResult.rows.length > 0 && selectedRowIdx !== null && (
+              {/* Delete selected rows button */}
+              {activeResult && activeResult.rows && activeResult.rows.length > 0 && selectedRowIndices.size > 0 && (
                 <button
-                  onClick={handleToggleDeleteSelectedRow}
-                  className={`p-1 rounded border transition ${
-                    deletedRowIndices.has(selectedRowIdx)
+                  onClick={handleToggleDeleteSelectedRows}
+                  className={`px-2 py-1 rounded border transition flex items-center space-x-1 text-xs font-medium ${
+                    Array.from(selectedRowIndices).every(idx => deletedRowIndices.has(idx))
                       ? 'bg-rose-500/20 text-rose-600 dark:text-rose-400 border-rose-500/40'
-                      : 'text-slate-500 hover:text-rose-600 dark:text-gray-400 dark:hover:text-rose-400 border-transparent hover:bg-slate-100 dark:hover:bg-[#282c34]'
+                      : 'text-slate-600 hover:text-rose-600 dark:text-gray-300 dark:hover:text-rose-400 border-slate-300 dark:border-[#3e4451] hover:bg-slate-100 dark:hover:bg-[#282c34]'
                   }`}
-                  title={deletedRowIndices.has(selectedRowIdx) ? 'Undo delete row' : 'Mark row for deletion (Delete / Backspace)'}
+                  title="Mark selected row(s) for deletion (Delete / Backspace)"
                 >
-                  <Trash2 className="w-4 h-4" />
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Delete{selectedRowIndices.size > 1 ? ` (${selectedRowIndices.size})` : ''}</span>
                 </button>
               )}
 
@@ -798,8 +894,9 @@ export const QueryEditor: React.FC<Props> = ({
                   onClick={() => {
                     setShowInspector(prev => {
                       const next = !prev;
-                      if (next && selectedRowIdx === null && activeResult.rows.length > 0) {
-                        setSelectedRowIdx(0);
+                      if (next && lastSelectedRowIdx === null && activeResult.rows.length > 0) {
+                        setSelectedRowIndices(new Set([0]));
+                        setLastSelectedRowIdx(0);
                       }
                       return next;
                     });
@@ -835,15 +932,25 @@ export const QueryEditor: React.FC<Props> = ({
             </div>
           ) : activeResult.rows && activeResult.rows.length > 0 ? (
             <div ref={tableContainerRef} className="overflow-auto h-full flex-1">
-              <table className="min-w-full border-collapse text-left font-mono text-xs">
+              <table key={`${resultVersion}_${activeResultTab}`} className="min-w-full border-collapse text-left font-mono text-xs">
                 <thead className="sticky top-0 bg-slate-100 dark:bg-[#181b1f] border-b border-slate-200 dark:border-[#2c313a] z-10 text-slate-700 dark:text-gray-300 font-semibold shadow-sm">
                   <tr>
+                    <th className="w-8 px-2 py-1.5 text-center border-r border-slate-200 dark:border-[#2c313a] select-none">
+                      <input
+                        ref={selectAllCheckboxRef}
+                        type="checkbox"
+                        checked={activeResult.rows.length > 0 && selectedRowIndices.size === activeResult.rows.length}
+                        onChange={handleToggleSelectAllRows}
+                        className="rounded border-slate-300 dark:border-[#3e4451] accent-blue-600 cursor-pointer align-middle"
+                        title="Select all rows"
+                      />
+                    </th>
                     <th className="w-12 px-3 py-1.5 text-center text-slate-400 dark:text-gray-500 border-r border-slate-200 dark:border-[#2c313a] select-none">#</th>
-                    {activeResult.columns.map(c => {
+                    {activeResult.columns.map((c, colIdx) => {
                       const fkInfo = fkMap.get(c.name);
                       return (
                         <th
-                          key={c.name}
+                          key={`${colIdx}_${c.name}`}
                           className="px-3 py-1.5 border-r border-slate-200 dark:border-[#2c313a] truncate select-none"
                           style={{ minWidth: 140 }}
                         >
@@ -871,7 +978,7 @@ export const QueryEditor: React.FC<Props> = ({
                 <tbody>
                   {paddingTop > 0 && (
                     <tr>
-                      <td colSpan={activeResult.columns.length + 1} style={{ height: `${paddingTop}px` }} />
+                      <td colSpan={activeResult.columns.length + 2} style={{ height: `${paddingTop}px` }} />
                     </tr>
                   )}
 
@@ -879,7 +986,7 @@ export const QueryEditor: React.FC<Props> = ({
                     const rIdx = virtualRow.index;
                     const row = activeResult.rows[rIdx];
                     if (!row) return null;
-                    const isSelected = selectedRowIdx === rIdx;
+                    const isSelected = selectedRowIndices.has(rIdx);
                     const isDeleted = deletedRowIndices.has(rIdx);
 
                     let rowBgClass = 'hover:bg-slate-50 dark:hover:bg-[#1a1d22]';
@@ -894,13 +1001,24 @@ export const QueryEditor: React.FC<Props> = ({
                     return (
                       <tr
                         key={virtualRow.key}
-                        onClick={() => setSelectedRowIdx(rIdx)}
+                        onClick={e => handleRowSelect(rIdx, e)}
                         className={`border-b border-slate-200/80 dark:border-[#24272e] h-7 cursor-pointer transition-colors ${rowBgClass}`}
                       >
+                        <td
+                          className="w-8 px-2 py-1 text-center border-r border-slate-200 dark:border-[#2c313a] select-none"
+                          onClick={e => handleToggleRowCheckbox(rIdx, e)}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={isSelected}
+                            onChange={() => {}}
+                            className="rounded border-slate-300 dark:border-[#3e4451] accent-blue-600 cursor-pointer align-middle"
+                          />
+                        </td>
                         <td className="w-12 px-3 py-1 text-center text-slate-400 dark:text-gray-500 border-r border-slate-200 dark:border-[#2c313a] text-[10px] select-none">
                           {rIdx + 1}
                         </td>
-                        {activeResult.columns.map(c => {
+                        {activeResult.columns.map((c, colIdx) => {
                           const cellKey = `${activeResultTab}_${rIdx}_${c.name}`;
                           const isEdited = editedCells.has(cellKey);
                           const isEditing = editingCell?.rowIdx === rIdx && editingCell?.colName === c.name;
@@ -923,13 +1041,13 @@ export const QueryEditor: React.FC<Props> = ({
 
                           return (
                             <td
-                              key={c.name}
+                              key={`${rIdx}_${colIdx}_${c.name}`}
                               onClick={(e) => {
                                 if ((e.metaKey || e.ctrlKey) && hasFk) {
                                   handleFkClick(e);
                                   return;
                                 }
-                                setSelectedRowIdx(rIdx);
+                                handleRowSelect(rIdx, e);
                               }}
                               onDoubleClick={() => handleStartCellEdit(rIdx, c.name, val)}
                               onContextMenu={(e) => handleCellContextMenu(e, rIdx, c, val)}
@@ -988,7 +1106,7 @@ export const QueryEditor: React.FC<Props> = ({
 
                   {paddingBottom > 0 && (
                     <tr>
-                      <td colSpan={activeResult.columns.length + 1} style={{ height: `${paddingBottom}px` }} />
+                      <td colSpan={activeResult.columns.length + 2} style={{ height: `${paddingBottom}px` }} />
                     </tr>
                   )}
                 </tbody>

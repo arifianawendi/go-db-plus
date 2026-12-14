@@ -563,8 +563,9 @@ func (d *MySQLDriver) ExecuteQuery(ctx context.Context, query string) ([]domain.
 	stmtIdx := 0
 
 	for {
-		cols, err := rows.Columns()
-		if err == nil && len(cols) > 0 {
+		rawCols, err := rows.Columns()
+		if err == nil && len(rawCols) > 0 {
+			cols := sqlutil.DeduplicateColumnNames(rawCols)
 			colTypes, _ := rows.ColumnTypes()
 			colMetas := make([]domain.ColumnMetadata, len(cols))
 			for i, c := range cols {

@@ -77,7 +77,9 @@ export const DataGrid: React.FC<Props> = ({
   const [newFilterVal, setNewFilterVal] = useState('');
 
   // Row selection & editing
-  const [selectedRowIndex, setSelectedRowIndex] = useState<number | null>(null);
+  const [selectedRowIndices, setSelectedRowIndices] = useState<Set<number>>(new Set());
+  const [lastSelectedRowIndex, setLastSelectedRowIndex] = useState<number | null>(null);
+  const selectAllCheckboxRef = useRef<HTMLInputElement>(null);
   const [editingCell, setEditingCell] = useState<{ rowIdx: number; colName: string } | null>(null);
   const [cellEditValue, setCellEditValue] = useState<string>('');
   const [showInspector, setShowInspector] = useState(false);
@@ -181,7 +183,8 @@ export const DataGrid: React.FC<Props> = ({
       const customEvent = e as CustomEvent<string>;
       if (!customEvent.detail || customEvent.detail === session.sessionId) {
         setLocalNewRows([]);
-        setSelectedRowIndex(null);
+        setSelectedRowIndices(new Set());
+        setLastSelectedRowIndex(null);
         setEditingCell(null);
         loadData();
       }
@@ -336,71 +339,152 @@ export const DataGrid: React.FC<Props> = ({
     onStageChange([mutation]);
   };
 
-  const handleDeleteSelectedRow = () => {
-    if (selectedRowIndex === null) return;
-    const row = allRows[selectedRowIndex];
-    if (!row) return;
-
-    if (row._tempKey) {
-      setLocalNewRows(prev => prev.filter(r => r._tempKey !== row._tempKey));
-      const cleanMutation = new domain.RowMutation({
-        type: 'clean',
-        table: tableName,
-        schema,
-        primaryKeyColumns: primaryKeyCols,
-        primaryKeys: { _tempKey: row._tempKey },
-      });
-      onStageChange([cleanMutation]);
-      setSelectedRowIndex(null);
+  const handleRowSelect = (rowIdx: number, e: React.MouseEvent) => {
+    if (e.shiftKey && lastSelectedRowIndex !== null) {
+      const start = Math.min(lastSelectedRowIndex, rowIdx);
+      const end = Math.max(lastSelectedRowIndex, rowIdx);
+      const next = new Set(e.metaKey || e.ctrlKey ? selectedRowIndices : []);
+      for (let i = start; i <= end; i++) {
+        next.add(i);
+      }
+      setSelectedRowIndices(next);
+      setLastSelectedRowIndex(rowIdx);
       return;
     }
 
-    const rowKey = getRowKey(row, selectedRowIndex);
-    let existing = stagedRows.get(rowKey);
-    if (!existing) {
-      const pks = getRowPrimaryKeys(row);
-      const pkKeys = Object.keys(pks);
-      if (pkKeys.length > 0) {
-        for (const mutation of stagedRows.values()) {
-          if (mutation.table === tableName && mutation.primaryKeys) {
-            const matches = pkKeys.every(k => String(mutation.primaryKeys[k] ?? '') === String(pks[k] ?? ''));
-            if (matches) {
-              existing = mutation;
-              break;
+    if (e.metaKey || e.ctrlKey) {
+      setSelectedRowIndices(prev => {
+        const next = new Set(prev);
+        if (next.has(rowIdx)) {
+          next.delete(rowIdx);
+        } else {
+          next.add(rowIdx);
+        }
+        return next;
+      });
+      setLastSelectedRowIndex(rowIdx);
+      return;
+    }
+
+    setSelectedRowIndices(new Set([rowIdx]));
+    setLastSelectedRowIndex(rowIdx);
+  };
+
+  const handleToggleRowCheckbox = (rowIdx: number, e: React.MouseEvent) => {
+    e.stopPropagation();
+    setSelectedRowIndices(prev => {
+      const next = new Set(prev);
+      if (next.has(rowIdx)) {
+        next.delete(rowIdx);
+      } else {
+        next.add(rowIdx);
+      }
+      return next;
+    });
+    setLastSelectedRowIndex(rowIdx);
+  };
+
+  const handleToggleSelectAllRows = () => {
+    if (allRows.length === 0) return;
+    if (selectedRowIndices.size === allRows.length) {
+      setSelectedRowIndices(new Set());
+    } else {
+      const all = new Set<number>();
+      for (let i = 0; i < allRows.length; i++) all.add(i);
+      setSelectedRowIndices(all);
+    }
+  };
+
+  const handleDeleteSelectedRows = () => {
+    if (selectedRowIndices.size === 0) return;
+
+    const indices = Array.from(selectedRowIndices);
+    const tempKeysToRemove = new Set<string>();
+    const mutationsToStage: domain.RowMutation[] = [];
+
+    const existingRowsToProcess: Array<{ row: Record<string, any>; idx: number; existing?: domain.RowMutation }> = [];
+
+    indices.forEach(idx => {
+      const row = allRows[idx];
+      if (!row) return;
+
+      if (row._tempKey) {
+        tempKeysToRemove.add(row._tempKey);
+        mutationsToStage.push(new domain.RowMutation({
+          type: 'clean',
+          table: tableName,
+          schema,
+          primaryKeyColumns: primaryKeyCols,
+          primaryKeys: { _tempKey: row._tempKey },
+        }));
+        return;
+      }
+
+      const rowKey = getRowKey(row, idx);
+      let existing = stagedRows.get(rowKey);
+      if (!existing) {
+        const pks = getRowPrimaryKeys(row);
+        const pkKeys = Object.keys(pks);
+        if (pkKeys.length > 0) {
+          for (const mutation of stagedRows.values()) {
+            if (mutation.table === tableName && mutation.primaryKeys) {
+              const matches = pkKeys.every(k => String(mutation.primaryKeys[k] ?? '') === String(pks[k] ?? ''));
+              if (matches) {
+                existing = mutation;
+                break;
+              }
             }
           }
         }
       }
-    }
-
-    if (existing && existing.type === 'delete') {
-      // Toggle un-mark deletion (TablePlus behavior)
-      const cleanMutation = new domain.RowMutation({
-        type: 'clean',
-        table: tableName,
-        schema,
-        primaryKeyColumns: primaryKeyCols,
-        primaryKeys: getRowPrimaryKeys(row),
-      });
-      onStageChange([cleanMutation]);
-      return;
-    }
-
-    const mutation = new domain.RowMutation({
-      type: 'delete',
-      table: tableName,
-      schema,
-      primaryKeyColumns: primaryKeyCols,
-      primaryKeys: getRowPrimaryKeys(row),
-      originalValues: { ...row },
+      existingRowsToProcess.push({ row, idx, existing });
     });
 
-    onStageChange([mutation]);
+    if (tempKeysToRemove.size > 0) {
+      setLocalNewRows(prev => prev.filter(r => !tempKeysToRemove.has(r._tempKey)));
+      setSelectedRowIndices(prev => {
+        const next = new Set(prev);
+        indices.forEach(idx => {
+          if (allRows[idx]?._tempKey) next.delete(idx);
+        });
+        return next;
+      });
+    }
+
+    const allExistingAlreadyDeleted =
+      existingRowsToProcess.length > 0 &&
+      existingRowsToProcess.every(item => item.existing?.type === 'delete');
+
+    existingRowsToProcess.forEach(({ row, existing }) => {
+      if (allExistingAlreadyDeleted && existing?.type === 'delete') {
+        mutationsToStage.push(new domain.RowMutation({
+          type: 'clean',
+          table: tableName,
+          schema,
+          primaryKeyColumns: primaryKeyCols,
+          primaryKeys: getRowPrimaryKeys(row),
+        }));
+      } else if (!existing || existing.type !== 'delete') {
+        mutationsToStage.push(new domain.RowMutation({
+          type: 'delete',
+          table: tableName,
+          schema,
+          primaryKeyColumns: primaryKeyCols,
+          primaryKeys: getRowPrimaryKeys(row),
+          originalValues: { ...row },
+        }));
+      }
+    });
+
+    if (mutationsToStage.length > 0) {
+      onStageChange(mutationsToStage);
+    }
   };
 
   const handleCancelChanges = () => {
     setLocalNewRows([]);
-    setSelectedRowIndex(null);
+    setSelectedRowIndices(new Set());
+    setLastSelectedRowIndex(null);
     setEditingCell(null);
     onDiscard?.();
     loadData();
@@ -427,15 +511,15 @@ export const DataGrid: React.FC<Props> = ({
           onCommit?.();
         }
       } else if ((e.key === 'Delete' || e.key === 'Backspace') && !isInputFocused && !editingCell) {
-        if (selectedRowIndex !== null) {
+        if (selectedRowIndices.size > 0) {
           e.preventDefault();
-          handleDeleteSelectedRow();
+          handleDeleteSelectedRows();
         }
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [session.sessionId, schema, tableName, page, pageSize, filters, sorts, selectedRowIndex, stagedRows, editingCell, localNewRows, onCommit, allRows, primaryKeyCols]);
+  }, [session.sessionId, schema, tableName, page, pageSize, filters, sorts, selectedRowIndices, stagedRows, editingCell, localNewRows, onCommit, allRows, primaryKeyCols]);
 
   const handleSortToggle = (col: string) => {
     setSorts(prev => {
@@ -485,7 +569,19 @@ export const DataGrid: React.FC<Props> = ({
   const paddingTop = virtualRows.length > 0 ? virtualRows[0]?.start || 0 : 0;
   const paddingBottom = virtualRows.length > 0 ? totalSize - (virtualRows[virtualRows.length - 1]?.end || 0) : 0;
 
-  const selectedRow = selectedRowIndex !== null ? allRows[selectedRowIndex] : null;
+  const selectedRow = lastSelectedRowIndex !== null ? allRows[lastSelectedRowIndex] : null;
+
+  useEffect(() => {
+    if (selectAllCheckboxRef.current) {
+      selectAllCheckboxRef.current.indeterminate =
+        selectedRowIndices.size > 0 && selectedRowIndices.size < allRows.length;
+    }
+  }, [selectedRowIndices, allRows.length]);
+
+  useEffect(() => {
+    setSelectedRowIndices(new Set());
+    setLastSelectedRowIndex(null);
+  }, [page, pageSize, tableName, schema]);
 
   if (viewMode === 'structure') {
     return (
@@ -590,13 +686,13 @@ export const DataGrid: React.FC<Props> = ({
           </button>
 
           <button
-            onClick={handleDeleteSelectedRow}
-            disabled={selectedRowIndex === null}
+            onClick={handleDeleteSelectedRows}
+            disabled={selectedRowIndices.size === 0}
             className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-800 dark:bg-[#282c34] dark:hover:bg-[#323842] dark:text-gray-200 rounded font-medium flex items-center space-x-1.5 transition border border-slate-300 dark:border-[#3e4451] disabled:opacity-40"
-            title="Mark selected row for deletion"
+            title="Mark selected row(s) for deletion (Delete / Backspace)"
           >
             <Trash2 className="w-3.5 h-3.5 text-rose-500 dark:text-rose-400" />
-            <span>Delete</span>
+            <span>Delete{selectedRowIndices.size > 1 ? ` (${selectedRowIndices.size})` : ''}</span>
           </button>
 
           <div className="h-4 w-[1px] bg-slate-200 dark:bg-[#2c313a] mx-1" />
@@ -680,8 +776,9 @@ export const DataGrid: React.FC<Props> = ({
             onClick={() => {
               setShowInspector(prev => {
                 const next = !prev;
-                if (next && selectedRowIndex === null && allRows.length > 0) {
-                  setSelectedRowIndex(0);
+                if (next && lastSelectedRowIndex === null && allRows.length > 0) {
+                  setSelectedRowIndices(new Set([0]));
+                  setLastSelectedRowIndex(0);
                 }
                 return next;
               });
@@ -782,6 +879,16 @@ export const DataGrid: React.FC<Props> = ({
             {/* Table Header */}
             <thead className="sticky top-0 bg-slate-100 dark:bg-[#181b1f] border-b border-slate-200 dark:border-[#2c313a] z-10 text-slate-700 dark:text-gray-300 font-semibold shadow-sm">
               <tr>
+                <th className="w-8 px-2 py-2 text-center border-r border-slate-200 dark:border-[#2c313a] select-none">
+                  <input
+                    ref={selectAllCheckboxRef}
+                    type="checkbox"
+                    checked={allRows.length > 0 && selectedRowIndices.size === allRows.length}
+                    onChange={handleToggleSelectAllRows}
+                    className="rounded border-slate-300 dark:border-[#3e4451] accent-blue-600 cursor-pointer align-middle"
+                    title="Select all rows"
+                  />
+                </th>
                 <th className="w-12 px-3 py-2 text-center text-slate-400 dark:text-gray-500 border-r border-slate-200 dark:border-[#2c313a] select-none">#</th>
                 {columns.map(col => {
                   const isSorted = sorts.find(s => s.column === col);
@@ -836,7 +943,7 @@ export const DataGrid: React.FC<Props> = ({
             <tbody>
               {paddingTop > 0 && (
                 <tr>
-                  <td colSpan={columns.length + 1} style={{ height: `${paddingTop}px` }} />
+                  <td colSpan={columns.length + 2} style={{ height: `${paddingTop}px` }} />
                 </tr>
               )}
 
@@ -846,7 +953,7 @@ export const DataGrid: React.FC<Props> = ({
                 if (!row) return null;
 
                 const rowState = getRowState(row, rowIdx);
-                const isSelected = selectedRowIndex === rowIdx;
+                const isSelected = selectedRowIndices.has(rowIdx);
 
                 let rowClasses = 'border-b border-slate-200/80 dark:border-[#24272e] transition h-7 ';
                 if (rowState === 'delete') {
@@ -881,9 +988,22 @@ export const DataGrid: React.FC<Props> = ({
                 return (
                   <tr
                     key={virtualRow.key}
-                    onClick={() => setSelectedRowIndex(rowIdx)}
+                    onClick={e => handleRowSelect(rowIdx, e)}
                     className={rowClasses}
                   >
+                    {/* Selection Checkbox */}
+                    <td
+                      className="w-8 px-2 py-1 text-center border-r border-slate-200 dark:border-[#2c313a] select-none"
+                      onClick={e => handleToggleRowCheckbox(rowIdx, e)}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={isSelected}
+                        onChange={() => {}}
+                        className="rounded border-slate-300 dark:border-[#3e4451] accent-blue-600 cursor-pointer align-middle"
+                      />
+                    </td>
+
                     {/* Index Column */}
                     <td className="w-12 px-3 py-1 text-center text-slate-400 dark:text-gray-500 border-r border-slate-200 dark:border-[#2c313a] text-[10px] select-none">
                       {rowIdx + 1}
@@ -911,7 +1031,7 @@ export const DataGrid: React.FC<Props> = ({
                               handleFkClick(e);
                               return;
                             }
-                            setSelectedRowIndex(rowIdx);
+                            handleRowSelect(rowIdx, e);
                           }}
                           onDoubleClick={() => handleStartCellEdit(rowIdx, col, val)}
                           onContextMenu={(e) => {
@@ -984,7 +1104,7 @@ export const DataGrid: React.FC<Props> = ({
 
               {paddingBottom > 0 && (
                 <tr>
-                  <td colSpan={columns.length + 1} style={{ height: `${paddingBottom}px` }} />
+                  <td colSpan={columns.length + 2} style={{ height: `${paddingBottom}px` }} />
                 </tr>
               )}
             </tbody>
