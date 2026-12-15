@@ -32,6 +32,7 @@ func (s *StatementSplitter) NextStatement() (string, error) {
 	inBacktick := false
 	inLineComment := false
 	inBlockComment := false
+	dollarTag := ""
 
 	for {
 		ch, err := s.reader.ReadByte()
@@ -156,6 +157,15 @@ func (s *StatementSplitter) NextStatement() (string, error) {
 			}
 		}
 
+		// Handle PostgreSQL Dollar-Quoted Strings ($$...$$ or $tag$...$tag$)
+		if dollarTag != "" {
+			stmt.WriteByte(ch)
+			if ch == '$' && strings.HasSuffix(stmt.String(), dollarTag) {
+				dollarTag = ""
+			}
+			continue
+		}
+
 		// Check start of Quotes
 		if ch == '\'' {
 			inSingleQuote = true
@@ -171,6 +181,13 @@ func (s *StatementSplitter) NextStatement() (string, error) {
 			inBacktick = true
 			stmt.WriteByte(ch)
 			continue
+		}
+		if ch == '$' {
+			if tag, ok := s.tryReadDollarTag(); ok {
+				dollarTag = tag
+				stmt.WriteString(tag)
+				continue
+			}
 		}
 
 		stmt.WriteByte(ch)
@@ -199,5 +216,44 @@ func (s *StatementSplitter) NextStatement() (string, error) {
 			stmt.Reset()
 		}
 	}
+}
+
+func (s *StatementSplitter) tryReadDollarTag() (string, bool) {
+	// Peek ahead up to 64 bytes to check for $tag$ (tag: [A-Za-z_][A-Za-z0-9_]* or empty for $$)
+	peekBytes, err := s.reader.Peek(64)
+	if err != nil && len(peekBytes) == 0 {
+		return "", false
+	}
+
+	tagLen := -1
+	for i, b := range peekBytes {
+		if b == '$' {
+			tagLen = i
+			break
+		}
+		if i == 0 {
+			if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_') {
+				return "", false
+			}
+		} else {
+			if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_') {
+				return "", false
+			}
+		}
+	}
+	if tagLen < 0 {
+		return "", false
+	}
+
+	var tag bytes.Buffer
+	tag.WriteByte('$')
+	for i := 0; i <= tagLen; i++ {
+		b, err := s.reader.ReadByte()
+		if err != nil {
+			return "", false
+		}
+		tag.WriteByte(b)
+	}
+	return tag.String(), true
 }
 

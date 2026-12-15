@@ -1253,11 +1253,7 @@ func (d *MySQLDriver) streamSQLDumpToFile(ctx context.Context, dbName, version, 
 
 						valStrs := make([]string, len(cols))
 						for i := range cols {
-							val := values[i]
-							if b, ok := val.([]byte); ok {
-								val = string(b)
-							}
-							valStrs[i] = formatSQLValue(val)
+							valStrs[i] = formatSQLValue(values[i])
 						}
 
 						rowVal := fmt.Sprintf("(%s)", strings.Join(valStrs, ", "))
@@ -1374,16 +1370,38 @@ func (d *MySQLDriver) RestoreDatabase(ctx context.Context, version, sqlContent s
 		}
 	}
 
-	// 2. Direct streaming execution via connection in safe batches
+	// 2. Direct streaming execution via single pinned connection
 	domain.ReportProgress(ctx, fmt.Sprintf("Executing SQL restore script into %s...", dbName))
-	count, err := sqlutil.ExecuteStream(ctx, d.db, strings.NewReader(sqlContent), func(executed, _ int) {
-		domain.ReportProgress(ctx, fmt.Sprintf("Restoring: %d statements executed...", executed))
-	})
+	count, err := d.execMySQLStream(ctx, dbName, strings.NewReader(sqlContent))
 	if err != nil {
 		return err
 	}
 	domain.ReportProgress(ctx, fmt.Sprintf("SQL restore completed: %d statements executed successfully.", count))
 	return nil
+}
+
+func (d *MySQLDriver) execMySQLStream(ctx context.Context, dbName string, reader io.Reader) (int, error) {
+	conn, err := d.db.Conn(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("failed to acquire mysql connection: %w", err)
+	}
+	defer conn.Close()
+
+	if dbName != "" {
+		if _, err := conn.ExecContext(ctx, fmt.Sprintf("USE `%s`", escapeIdentifier(dbName))); err != nil {
+			return 0, fmt.Errorf("failed to select database %s: %w", dbName, err)
+		}
+	}
+
+	// Ensure foreign key checks are disabled on this exact pinned session during restore
+	_, _ = conn.ExecContext(ctx, "SET FOREIGN_KEY_CHECKS = 0")
+	defer func() {
+		_, _ = conn.ExecContext(context.Background(), "SET FOREIGN_KEY_CHECKS = 1")
+	}()
+
+	return sqlutil.ExecuteStream(ctx, conn, reader, func(executed, _ int) {
+		domain.ReportProgress(ctx, fmt.Sprintf("Restoring: %d statements executed...", executed))
+	})
 }
 
 func (d *MySQLDriver) RestoreDatabaseFromFile(ctx context.Context, version, filePath string) error {
@@ -1478,11 +1496,9 @@ func (d *MySQLDriver) RestoreDatabaseFromFile(ctx context.Context, version, file
 		}
 	}
 
-	// 2. Direct streaming execution via connection in safe batches
+	// 2. Direct streaming execution via single pinned connection
 	domain.ReportProgress(ctx, fmt.Sprintf("Executing SQL restore stream into %s...", dbName))
-	count, err := sqlutil.ExecuteStream(ctx, d.db, reader, func(executed, _ int) {
-		domain.ReportProgress(ctx, fmt.Sprintf("Restoring: %d statements executed...", executed))
-	})
+	count, err := d.execMySQLStream(ctx, dbName, reader)
 	if err != nil {
 		return err
 	}

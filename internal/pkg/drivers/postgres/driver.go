@@ -9,10 +9,12 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
 	"reflect"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -852,28 +854,181 @@ func escapeIdentifierPG(ident string) string {
 	return strings.ReplaceAll(ident, "\"", "\"\"")
 }
 
+func formatUUIDBytes(b [16]byte) string {
+	return fmt.Sprintf("%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+		b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15])
+}
+
+func quotePGString(s string) string {
+	return fmt.Sprintf("'%s'", strings.ReplaceAll(s, "'", "''"))
+}
+
 func formatSQLValuePG(v interface{}) string {
+	return formatSQLValuePGWithType(v, "")
+}
+
+func formatSQLValuePGWithType(v interface{}, colType string) string {
 	if v == nil {
 		return "NULL"
 	}
+	normType := strings.ToLower(strings.TrimSpace(colType))
+
 	switch val := v.(type) {
+	case [16]byte:
+		return quotePGString(formatUUIDBytes(val))
+	case pgtype.UUID:
+		if !val.Valid {
+			return "NULL"
+		}
+		return quotePGString(formatUUIDBytes(val.Bytes))
+	case *pgtype.UUID:
+		if val == nil || !val.Valid {
+			return "NULL"
+		}
+		return quotePGString(formatUUIDBytes(val.Bytes))
+	case []byte:
+		if len(val) == 16 && strings.Contains(normType, "uuid") {
+			var b [16]byte
+			copy(b[:], val)
+			return quotePGString(formatUUIDBytes(b))
+		}
+		return fmt.Sprintf("'\\x%x'", val)
+	case pgtype.Numeric:
+		if !val.Valid {
+			return "NULL"
+		}
+		if jsonBytes, err := val.MarshalJSON(); err == nil {
+			s := strings.Trim(string(jsonBytes), "\"")
+			if s == "null" {
+				return "NULL"
+			}
+			return s
+		}
+		if val.Int != nil {
+			return val.Int.String()
+		}
+		return "NULL"
+	case *pgtype.Numeric:
+		if val == nil || !val.Valid {
+			return "NULL"
+		}
+		return formatSQLValuePGWithType(*val, colType)
+	case map[string]interface{}, []interface{}:
+		if b, err := json.Marshal(val); err == nil {
+			return quotePGString(string(b))
+		}
+		return "NULL"
+	case netip.Addr:
+		if !val.IsValid() {
+			return "NULL"
+		}
+		return quotePGString(val.String())
+	case netip.Prefix:
+		if !val.IsValid() {
+			return "NULL"
+		}
+		return quotePGString(val.String())
+	case net.IP:
+		if val == nil {
+			return "NULL"
+		}
+		return quotePGString(val.String())
+	case *net.IPNet:
+		if val == nil {
+			return "NULL"
+		}
+		return quotePGString(val.String())
+	case net.IPNet:
+		return quotePGString(val.String())
 	case time.Time:
-		return fmt.Sprintf("'%s'", val.Format("2006-01-02 15:04:05.000000-07"))
+		if normType == "date" {
+			return quotePGString(val.Format("2006-01-02"))
+		}
+		if normType == "time" || normType == "time without time zone" {
+			return quotePGString(val.Format("15:04:05.000000"))
+		}
+		if normType == "timetz" || normType == "time with time zone" {
+			return quotePGString(val.Format("15:04:05.000000-07"))
+		}
+		if normType == "timestamp" || normType == "timestamp without time zone" {
+			return quotePGString(val.Format("2006-01-02 15:04:05.000000"))
+		}
+		return quotePGString(val.Format("2006-01-02 15:04:05.000000-07"))
 	case *time.Time:
 		if val == nil {
 			return "NULL"
 		}
-		return fmt.Sprintf("'%s'", val.Format("2006-01-02 15:04:05.000000-07"))
+		return formatSQLValuePGWithType(*val, colType)
 	case string:
-		escaped := strings.ReplaceAll(val, "'", "''")
-		return fmt.Sprintf("'%s'", escaped)
+		return quotePGString(val)
 	case bool:
 		if val {
 			return "TRUE"
 		}
 		return "FALSE"
-	default:
+	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
 		return fmt.Sprintf("%v", val)
+	case fmt.Stringer:
+		return quotePGString(val.String())
+	}
+
+	rv := reflect.ValueOf(v)
+	if rv.Kind() == reflect.Ptr {
+		if rv.IsNil() {
+			return "NULL"
+		}
+		return formatSQLValuePGWithType(rv.Elem().Interface(), colType)
+	}
+	if rv.Kind() == reflect.Array && rv.Len() == 16 && rv.Type().Elem().Kind() == reflect.Uint8 {
+		var b [16]byte
+		for i := 0; i < 16; i++ {
+			b[i] = byte(rv.Index(i).Uint())
+		}
+		return quotePGString(formatUUIDBytes(b))
+	}
+	if rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array {
+		elems := make([]string, rv.Len())
+		for i := 0; i < rv.Len(); i++ {
+			elems[i] = formatPGArrayElement(rv.Index(i).Interface())
+		}
+		return quotePGString("{" + strings.Join(elems, ",") + "}")
+	}
+
+	return fmt.Sprintf("%v", v)
+}
+
+func formatPGArrayElement(elem interface{}) string {
+	if elem == nil {
+		return "NULL"
+	}
+	switch v := elem.(type) {
+	case string:
+		escaped := strings.ReplaceAll(v, "\\", "\\\\")
+		escaped = strings.ReplaceAll(escaped, "\"", "\\\"")
+		return `"` + escaped + `"`
+	case [16]byte:
+		return formatUUIDBytes(v)
+	case bool:
+		if v {
+			return "t"
+		}
+		return "f"
+	default:
+		rv := reflect.ValueOf(elem)
+		if rv.Kind() == reflect.Array && rv.Len() == 16 && rv.Type().Elem().Kind() == reflect.Uint8 {
+			var b [16]byte
+			for i := 0; i < 16; i++ {
+				b[i] = byte(rv.Index(i).Uint())
+			}
+			return formatUUIDBytes(b)
+		}
+		s := fmt.Sprintf("%v", elem)
+		if strings.ContainsAny(s, ",{}\"\\ \t\n") {
+			escaped := strings.ReplaceAll(s, "\\", "\\\\")
+			escaped = strings.ReplaceAll(escaped, "\"", "\\\"")
+			return `"` + escaped + `"`
+		}
+		return s
 	}
 }
 
@@ -1347,6 +1502,34 @@ func (d *PostgresDriver) DumpDatabaseToPath(ctx context.Context, version, target
 	return d.streamPGDumpToFile(ctx, targetPath, includeStructure, includeData, noOwner, clean, compress)
 }
 
+var pgNextvalSeqRegex = regexp.MustCompile(`nextval\('([^']+)'::regclass\)`)
+
+func formatPGColumnType(col domain.ColumnInfo) string {
+	dt := strings.ToLower(strings.TrimSpace(col.DataType))
+	switch dt {
+	case "character varying", "varchar", "character", "char":
+		if col.CharMaxLength != nil && *col.CharMaxLength > 0 {
+			return fmt.Sprintf("%s(%d)", col.DataType, *col.CharMaxLength)
+		}
+	case "numeric", "decimal":
+		if col.NumericPrecision != nil && *col.NumericPrecision > 0 {
+			if col.NumericScale != nil && *col.NumericScale >= 0 {
+				return fmt.Sprintf("%s(%d,%d)", col.DataType, *col.NumericPrecision, *col.NumericScale)
+			}
+			return fmt.Sprintf("%s(%d)", col.DataType, *col.NumericPrecision)
+		}
+	case "array":
+		if col.FormattedType != "" {
+			return strings.TrimPrefix(col.FormattedType, "_") + "[]"
+		}
+	case "user-defined":
+		if col.FormattedType != "" {
+			return fmt.Sprintf("\"%s\"", escapeIdentifierPG(col.FormattedType))
+		}
+	}
+	return col.DataType
+}
+
 func (d *PostgresDriver) streamPGDumpToFile(ctx context.Context, targetPath string, includeStructure, includeData, noOwner, clean, compress bool) error {
 	schemas, err := d.GetSchemas(ctx, d.cfg.Database)
 	if err != nil {
@@ -1374,9 +1557,35 @@ func (d *PostgresDriver) streamPGDumpToFile(ctx context.Context, targetPath stri
 		d.cfg.Database, time.Now().Format(time.RFC3339)))
 	_, _ = bw.WriteString("BEGIN;\n\n")
 
+	typeMap := pgtype.NewMap()
+	var deferredConstraints []string
+	var deferredIndexes []string
+	var deferredSequences []string
+
 	for _, schema := range schemas {
 		_, _ = bw.WriteString(fmt.Sprintf("-- -----------------------------------------------------\n-- Schema: %s\n-- -----------------------------------------------------\n", schema))
-		_, _ = bw.WriteString(fmt.Sprintf("CREATE SCHEMA IF NOT EXISTS \"%s\";\n\n", schema))
+		_, _ = bw.WriteString(fmt.Sprintf("CREATE SCHEMA IF NOT EXISTS \"%s\";\n\n", escapeIdentifierPG(schema)))
+
+		if includeStructure {
+			seqQuery := `
+				SELECT sequence_name, data_type, start_value, increment
+				FROM information_schema.sequences
+				WHERE sequence_schema = $1
+				ORDER BY sequence_name ASC`
+			if seqRows, seqErr := d.pool.Query(ctx, seqQuery, schema); seqErr == nil {
+				for seqRows.Next() {
+					var seqName, seqType, startVal, incVal string
+					if err := seqRows.Scan(&seqName, &seqType, &startVal, &incVal); err == nil {
+						_, _ = bw.WriteString(fmt.Sprintf(
+							"CREATE SEQUENCE IF NOT EXISTS \"%s\".\"%s\" AS %s INCREMENT BY %s START WITH %s;\n",
+							escapeIdentifierPG(schema), escapeIdentifierPG(seqName), seqType, incVal, startVal,
+						))
+					}
+				}
+				seqRows.Close()
+				_, _ = bw.WriteString("\n")
+			}
+		}
 
 		tables, err := d.GetTables(ctx, schema)
 		if err != nil {
@@ -1391,27 +1600,39 @@ func (d *PostgresDriver) streamPGDumpToFile(ctx context.Context, targetPath stri
 			domain.ReportProgress(ctx, fmt.Sprintf("Dumping [%d/%d]: %s.%s", i+1, len(tables), schema, tableName))
 
 			if clean {
-				_, _ = bw.WriteString(fmt.Sprintf("DROP TABLE IF EXISTS \"%s\".\"%s\" CASCADE;\n", schema, tableName))
+				_, _ = bw.WriteString(fmt.Sprintf("DROP TABLE IF EXISTS \"%s\".\"%s\" CASCADE;\n", escapeIdentifierPG(schema), escapeIdentifierPG(tableName)))
 			}
 
 			if includeStructure {
 				structInfo, err := d.GetTableStructure(ctx, schema, tableName)
 				if err == nil && structInfo != nil {
-					_, _ = bw.WriteString(fmt.Sprintf("CREATE TABLE \"%s\".\"%s\" (\n", schema, tableName))
+					_, _ = bw.WriteString(fmt.Sprintf("CREATE TABLE \"%s\".\"%s\" (\n", escapeIdentifierPG(schema), escapeIdentifierPG(tableName)))
 
 					var colDefs []string
 					var pkCols []string
 					for _, col := range structInfo.Columns {
-						def := fmt.Sprintf("    \"%s\" %s", col.Name, col.DataType)
+						def := fmt.Sprintf("    \"%s\" %s", escapeIdentifierPG(col.Name), formatPGColumnType(col))
 						if !col.IsNullable {
 							def += " NOT NULL"
 						}
 						if col.DefaultValue != nil && *col.DefaultValue != "" {
 							def += fmt.Sprintf(" DEFAULT %s", *col.DefaultValue)
+							if m := pgNextvalSeqRegex.FindStringSubmatch(*col.DefaultValue); len(m) == 2 {
+								seqRef := m[1]
+								if !strings.Contains(seqRef, ".") {
+									seqRef = fmt.Sprintf("\"%s\".\"%s\"", escapeIdentifierPG(schema), escapeIdentifierPG(seqRef))
+								}
+								deferredSequences = append(deferredSequences, fmt.Sprintf(
+									"SELECT pg_catalog.setval('%s', COALESCE((SELECT MAX(\"%s\") FROM \"%s\".\"%s\"), 1), (SELECT EXISTS (SELECT 1 FROM \"%s\".\"%s\")));",
+									strings.ReplaceAll(seqRef, "'", "''"),
+									escapeIdentifierPG(col.Name), escapeIdentifierPG(schema), escapeIdentifierPG(tableName),
+									escapeIdentifierPG(schema), escapeIdentifierPG(tableName),
+								))
+							}
 						}
 						colDefs = append(colDefs, def)
 						if col.IsPrimaryKey {
-							pkCols = append(pkCols, fmt.Sprintf("\"%s\"", col.Name))
+							pkCols = append(pkCols, fmt.Sprintf("\"%s\"", escapeIdentifierPG(col.Name)))
 						}
 					}
 					if len(pkCols) > 0 {
@@ -1421,24 +1642,72 @@ func (d *PostgresDriver) streamPGDumpToFile(ctx context.Context, targetPath stri
 					_, _ = bw.WriteString("\n);\n")
 
 					if !noOwner && d.cfg.User != "" {
-						_, _ = bw.WriteString(fmt.Sprintf("ALTER TABLE \"%s\".\"%s\" OWNER TO \"%s\";\n", schema, tableName, d.cfg.User))
+						_, _ = bw.WriteString(fmt.Sprintf("ALTER TABLE \"%s\".\"%s\" OWNER TO \"%s\";\n", escapeIdentifierPG(schema), escapeIdentifierPG(tableName), escapeIdentifierPG(d.cfg.User)))
 					}
 					_, _ = bw.WriteString("\n")
+
+					// Collect Unique & Foreign Key constraints to apply after data load
+					conQuery := `
+						SELECT c.conname, pg_get_constraintdef(c.oid, true)
+						FROM pg_constraint c
+						JOIN pg_class t ON t.oid = c.conrelid
+						JOIN pg_namespace n ON n.oid = t.relnamespace
+						WHERE n.nspname = $1 AND t.relname = $2 AND c.contype IN ('u', 'f')
+						ORDER BY c.contype DESC, c.conname ASC`
+					if conRows, conErr := d.pool.Query(ctx, conQuery, schema, tableName); conErr == nil {
+						for conRows.Next() {
+							var conName, conDef string
+							if err := conRows.Scan(&conName, &conDef); err == nil {
+								deferredConstraints = append(deferredConstraints, fmt.Sprintf(
+									"ALTER TABLE \"%s\".\"%s\" ADD CONSTRAINT \"%s\" %s;",
+									escapeIdentifierPG(schema), escapeIdentifierPG(tableName), escapeIdentifierPG(conName), conDef,
+								))
+							}
+						}
+						conRows.Close()
+					}
+
+					// Collect non-constraint indexes
+					idxQuery := `
+						SELECT indexdef
+						FROM pg_indexes
+						WHERE schemaname = $1 AND tablename = $2
+						  AND indexname NOT IN (
+							SELECT c.conname
+							FROM pg_constraint c
+							JOIN pg_class t ON t.oid = c.conrelid
+							JOIN pg_namespace n ON n.oid = t.relnamespace
+							WHERE n.nspname = $1 AND t.relname = $2 AND c.contype IN ('p', 'u')
+						  )
+						ORDER BY indexname ASC`
+					if idxRows, idxErr := d.pool.Query(ctx, idxQuery, schema, tableName); idxErr == nil {
+						for idxRows.Next() {
+							var idxDef string
+							if err := idxRows.Scan(&idxDef); err == nil {
+								deferredIndexes = append(deferredIndexes, idxDef+";")
+							}
+						}
+						idxRows.Close()
+					}
 				}
 			}
 
 			if includeData {
-				dataRows, err := d.pool.Query(ctx, fmt.Sprintf("SELECT * FROM \"%s\".\"%s\"", schema, tableName))
+				dataRows, err := d.pool.Query(ctx, fmt.Sprintf("SELECT * FROM \"%s\".\"%s\"", escapeIdentifierPG(schema), escapeIdentifierPG(tableName)))
 				if err == nil {
 					fds := dataRows.FieldDescriptions()
 					cols := make([]string, len(fds))
 					colNames := make([]string, len(fds))
+					colTypes := make([]string, len(fds))
 					for i, fd := range fds {
 						cols[i] = string(fd.Name)
-						colNames[i] = fmt.Sprintf("\"%s\"", fd.Name)
+						colNames[i] = fmt.Sprintf("\"%s\"", escapeIdentifierPG(string(fd.Name)))
+						if dt, ok := typeMap.TypeForOID(fd.DataTypeOID); ok {
+							colTypes[i] = dt.Name
+						}
 					}
 					if len(cols) > 0 {
-						header := fmt.Sprintf("INSERT INTO \"%s\".\"%s\" (%s) VALUES\n", schema, tableName, strings.Join(colNames, ", "))
+						header := fmt.Sprintf("INSERT INTO \"%s\".\"%s\" (%s) VALUES\n", escapeIdentifierPG(schema), escapeIdentifierPG(tableName), strings.Join(colNames, ", "))
 						batchCount := 0
 						const maxRowsPerInsert = 500
 
@@ -1449,7 +1718,7 @@ func (d *PostgresDriver) streamPGDumpToFile(ctx context.Context, targetPath stri
 							}
 							valStrs := make([]string, len(vals))
 							for i, v := range vals {
-								valStrs[i] = formatSQLValuePG(v)
+								valStrs[i] = formatSQLValuePGWithType(v, colTypes[i])
 							}
 							rowVal := fmt.Sprintf("(%s)", strings.Join(valStrs, ", "))
 
@@ -1481,6 +1750,30 @@ func (d *PostgresDriver) streamPGDumpToFile(ctx context.Context, targetPath stri
 			}
 			_ = bw.Flush()
 		}
+	}
+
+	if len(deferredConstraints) > 0 {
+		_, _ = bw.WriteString("-- -----------------------------------------------------\n-- Constraints & Foreign Keys\n-- -----------------------------------------------------\n")
+		for _, stmt := range deferredConstraints {
+			_, _ = bw.WriteString(stmt + "\n")
+		}
+		_, _ = bw.WriteString("\n")
+	}
+
+	if len(deferredIndexes) > 0 {
+		_, _ = bw.WriteString("-- -----------------------------------------------------\n-- Indexes\n-- -----------------------------------------------------\n")
+		for _, stmt := range deferredIndexes {
+			_, _ = bw.WriteString(stmt + "\n")
+		}
+		_, _ = bw.WriteString("\n")
+	}
+
+	if len(deferredSequences) > 0 {
+		_, _ = bw.WriteString("-- -----------------------------------------------------\n-- Sequence Values\n-- -----------------------------------------------------\n")
+		for _, stmt := range deferredSequences {
+			_, _ = bw.WriteString(stmt + "\n")
+		}
+		_, _ = bw.WriteString("\n")
 	}
 
 	_, _ = bw.WriteString("COMMIT;\n")
@@ -1615,6 +1908,72 @@ func (d *PostgresDriver) RestoreDatabaseCustom(ctx context.Context, version, bas
 	return "pg_restore completed successfully.", nil
 }
 
+func (d *PostgresDriver) execPGSQLStream(ctx context.Context, reader io.Reader) error {
+	conn, err := d.pool.Acquire(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to acquire postgres connection: %w", err)
+	}
+	defer conn.Release()
+
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to begin postgres restore transaction: %w", err)
+	}
+	defer func() {
+		if tx != nil {
+			_ = tx.Rollback(ctx)
+		}
+	}()
+
+	splitter := sqlutil.NewStatementSplitter(reader)
+	executed := 0
+	lastProgress := time.Now()
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		stmt, err := splitter.NextStatement()
+		if err != nil {
+			if err == io.EOF {
+				break
+			}
+			return fmt.Errorf("failed parsing SQL stream at statement %d: %w", executed+1, err)
+		}
+
+		trimmed := strings.TrimSpace(stmt)
+		if trimmed == "" {
+			continue
+		}
+
+		upper := strings.ToUpper(trimmed)
+		if upper == "BEGIN" || upper == "BEGIN TRANSACTION" || upper == "COMMIT" {
+			continue
+		}
+
+		if _, err := tx.Exec(ctx, trimmed); err != nil {
+			preview := trimmed
+			if len(preview) > 120 {
+				preview = preview[:120] + "..."
+			}
+			return fmt.Errorf("error at statement %d (%s): %w", executed+1, preview, err)
+		}
+		executed++
+
+		if time.Since(lastProgress) > 300*time.Millisecond {
+			domain.ReportProgress(ctx, fmt.Sprintf("Restoring: %d statements executed...", executed))
+			lastProgress = time.Now()
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("failed to commit postgres restore transaction: %w", err)
+	}
+	tx = nil
+	domain.ReportProgress(ctx, fmt.Sprintf("SQL restore completed: %d statements executed successfully.", executed))
+	return nil
+}
+
 func (d *PostgresDriver) RestoreDatabase(ctx context.Context, version string, sqlContent string) error {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
@@ -1624,11 +1983,7 @@ func (d *PostgresDriver) RestoreDatabase(ctx context.Context, version string, sq
 	}
 
 	domain.ReportProgress(ctx, fmt.Sprintf("Restoring SQL into database %s...", d.cfg.Database))
-	_, err := d.pool.Exec(ctx, sqlContent)
-	if err == nil {
-		domain.ReportProgress(ctx, "SQL restore completed successfully.")
-	}
-	return err
+	return d.execPGSQLStream(ctx, strings.NewReader(sqlContent))
 }
 
 func (d *PostgresDriver) RestoreDatabaseFromFile(ctx context.Context, version, filePath string) error {
@@ -1716,17 +2071,8 @@ func (d *PostgresDriver) RestoreDatabaseFromFile(ctx context.Context, version, f
 		reader = gr
 	}
 
-	contentBytes, err := io.ReadAll(reader)
-	if err != nil {
-		return fmt.Errorf("failed to read restore file: %w", err)
-	}
-
-	domain.ReportProgress(ctx, fmt.Sprintf("Executing SQL restore into database %s...", d.cfg.Database))
-	_, err = d.pool.Exec(ctx, string(contentBytes))
-	if err == nil {
-		domain.ReportProgress(ctx, "SQL restore completed successfully.")
-	}
-	return err
+	domain.ReportProgress(ctx, fmt.Sprintf("Executing streaming SQL restore into database %s...", d.cfg.Database))
+	return d.execPGSQLStream(ctx, reader)
 }
 
 

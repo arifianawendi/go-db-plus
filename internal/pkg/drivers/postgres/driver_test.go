@@ -2,8 +2,11 @@ package postgres
 
 import (
 	"context"
+	"math/big"
 	"testing"
+	"time"
 
+	"github.com/jackc/pgx/v5/pgtype"
 	"godbplus/internal/domain"
 )
 
@@ -106,5 +109,55 @@ func TestPostgresPreviewSQL(t *testing.T) {
 	_, err = d.PreviewSQL(ctx, invalidMutations)
 	if err != domain.ErrMissingPrimaryKey {
 		t.Errorf("Expected ErrMissingPrimaryKey, got %v", err)
+	}
+}
+
+func TestFormatSQLValuePG(t *testing.T) {
+	uuidBytes := [16]byte{1, 160, 244, 255, 204, 54, 113, 124, 174, 29, 128, 84, 192, 13, 249, 142}
+	if got := formatSQLValuePG(uuidBytes); got != "'01a0f4ff-cc36-717c-ae1d-8054c00df98e'" {
+		t.Errorf("UUID [16]byte failed: got %s", got)
+	}
+
+	pgUUID := pgtype.UUID{Bytes: uuidBytes, Valid: true}
+	if got := formatSQLValuePG(pgUUID); got != "'01a0f4ff-cc36-717c-ae1d-8054c00df98e'" {
+		t.Errorf("pgtype.UUID failed: got %s", got)
+	}
+
+	if got := formatSQLValuePG(pgtype.UUID{Valid: false}); got != "NULL" {
+		t.Errorf("invalid pgtype.UUID should be NULL, got %s", got)
+	}
+
+	if got := formatSQLValuePG([]byte{0xde, 0xad, 0xbe, 0xef}); got != "'\\xdeadbeef'" {
+		t.Errorf("bytea failed: got %s", got)
+	}
+
+	if got := formatSQLValuePGWithType(uuidBytes[:], "uuid"); got != "'01a0f4ff-cc36-717c-ae1d-8054c00df98e'" {
+		t.Errorf("uuid []byte with colType failed: got %s", got)
+	}
+
+	if got := formatSQLValuePG(map[string]interface{}{"role": "admin"}); got != "'{\"role\":\"admin\"}'" {
+		t.Errorf("jsonb map failed: got %s", got)
+	}
+
+	num := pgtype.Numeric{Int: big.NewInt(12345), Exp: -2, Valid: true}
+	if got := formatSQLValuePG(num); got != "123.45" {
+		t.Errorf("pgtype.Numeric failed: got %s", got)
+	}
+
+	if got := formatSQLValuePG([]string{"a", "b,c"}); got != "'{\"a\",\"b,c\"}'" {
+		t.Errorf("[]string array failed: got %s", got)
+	}
+
+	if got := formatSQLValuePG([]int64{10, 20}); got != "'{10,20}'" {
+		t.Errorf("[]int64 array failed: got %s", got)
+	}
+
+	dt := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
+	if got := formatSQLValuePGWithType(dt, "date"); got != "'2026-12-15'" {
+		t.Errorf("date formatting failed: got %s", got)
+	}
+
+	if got := formatSQLValuePG("O'Reilly"); got != "'O''Reilly'" {
+		t.Errorf("string escaping failed: got %s", got)
 	}
 }

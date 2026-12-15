@@ -80,3 +80,47 @@ func TestSanitizeStatement(t *testing.T) {
 	}
 }
 
+func TestStatementSplitterDollarQuoting(t *testing.T) {
+	pgSQL := `
+CREATE OR REPLACE FUNCTION test_fn() RETURNS void AS $$
+BEGIN
+    RAISE NOTICE 'hello; world';
+    PERFORM 1;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE FUNCTION tagged_fn() RETURNS text AS $body$
+BEGIN
+    RETURN 'a;b';
+END;
+$body$ LANGUAGE plpgsql;
+
+SELECT $1;
+`
+	splitter := NewStatementSplitter(strings.NewReader(pgSQL))
+	var stmts []string
+	for {
+		s, err := splitter.NextStatement()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		stmts = append(stmts, s)
+	}
+
+	if len(stmts) != 3 {
+		t.Fatalf("expected 3 statements, got %d:\n%s", len(stmts), strings.Join(stmts, "\n---\n"))
+	}
+	if !strings.Contains(stmts[0], "PERFORM 1;") {
+		t.Errorf("expected $$ body preserved in statement 0, got: %s", stmts[0])
+	}
+	if !strings.Contains(stmts[1], "RETURN 'a;b';") {
+		t.Errorf("expected $body$ body preserved in statement 1, got: %s", stmts[1])
+	}
+	if stmts[2] != "SELECT $1" {
+		t.Errorf("expected 'SELECT $1', got: %s", stmts[2])
+	}
+}
+

@@ -29,8 +29,18 @@ type Execer interface {
 }
 
 // ExecuteStream reads SQL from reader, splits into statements, and executes them in sequence.
-// It reports progress periodically via progressFn.
+// When db is *sql.DB, it pins a single *sql.Conn so session-level statements (USE, SET FOREIGN_KEY_CHECKS) persist.
 func ExecuteStream(ctx context.Context, db Execer, reader io.Reader, progressFn func(executed int, totalEstimate int)) (int, error) {
+	execTarget := db
+	if sqlDB, ok := db.(*sql.DB); ok {
+		conn, err := sqlDB.Conn(ctx)
+		if err != nil {
+			return 0, fmt.Errorf("failed to acquire dedicated SQL connection: %w", err)
+		}
+		defer conn.Close()
+		execTarget = conn
+	}
+
 	splitter := NewStatementSplitter(reader)
 	executed := 0
 	lastProgress := time.Now()
@@ -49,7 +59,7 @@ func ExecuteStream(ctx context.Context, db Execer, reader io.Reader, progressFn 
 		currentBatchCount := batchCount
 		batchCount = 0
 
-		if _, err := db.ExecContext(ctx, batchSQL); err != nil {
+		if _, err := execTarget.ExecContext(ctx, batchSQL); err != nil {
 			return fmt.Errorf("failed executing SQL batch around statement %d: %w", executed+1, err)
 		}
 		executed += currentBatchCount
@@ -96,7 +106,7 @@ func ExecuteStream(ctx context.Context, db Execer, reader io.Reader, progressFn 
 				return executed, err
 			}
 			// Execute DDL statement individually
-			if _, err := db.ExecContext(ctx, trimmed); err != nil {
+			if _, err := execTarget.ExecContext(ctx, trimmed); err != nil {
 				return executed, fmt.Errorf("error executing statement %d (%s...): %w", executed+1, truncate(trimmed, 60), err)
 			}
 			executed++
