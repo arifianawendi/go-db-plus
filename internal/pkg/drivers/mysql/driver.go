@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -423,9 +424,35 @@ func (d *MySQLDriver) GetTableStructure(ctx context.Context, schema, table strin
 	return structure, nil
 }
 
-func (d *MySQLDriver) GetTableData(ctx context.Context, req domain.DataRequest) (*domain.DataResponse, error) {
+func (d *MySQLDriver) getDB() (*sql.DB, error) {
 	d.mu.RLock()
-	defer d.mu.RUnlock()
+	db := d.db
+	d.mu.RUnlock()
+	if db == nil {
+		return nil, fmt.Errorf("mysql connection is closed")
+	}
+	return db, nil
+}
+
+func formatMySQLWhereClauses(keys []string, vals map[string]interface{}, args *[]interface{}) []string {
+	clauses := make([]string, 0, len(keys))
+	for _, k := range keys {
+		v := vals[k]
+		if v == nil {
+			clauses = append(clauses, fmt.Sprintf("`%s` IS NULL", escapeIdentifier(k)))
+		} else {
+			clauses = append(clauses, fmt.Sprintf("`%s` = ?", escapeIdentifier(k)))
+			*args = append(*args, v)
+		}
+	}
+	return clauses
+}
+
+func (d *MySQLDriver) GetTableData(ctx context.Context, req domain.DataRequest) (*domain.DataResponse, error) {
+	db, err := d.getDB()
+	if err != nil {
+		return nil, err
+	}
 
 	start := time.Now()
 	dbName := d.resolveDatabase(ctx, req.Schema)
@@ -464,7 +491,9 @@ func (d *MySQLDriver) GetTableData(ctx context.Context, req domain.DataRequest) 
 	// Count total rows
 	var totalRows int64
 	countSQL := fmt.Sprintf("SELECT COUNT(*) FROM `%s`.`%s`%s", escapeIdentifier(dbName), escapeIdentifier(req.Table), whereSQL)
-	_ = d.db.QueryRowContext(ctx, countSQL, args...).Scan(&totalRows)
+	if countErr := db.QueryRowContext(ctx, countSQL, args...).Scan(&totalRows); countErr != nil {
+		return nil, fmt.Errorf("failed to count mysql rows: %w", countErr)
+	}
 
 	// Order by
 	var orderClauses []string
@@ -492,7 +521,7 @@ func (d *MySQLDriver) GetTableData(ctx context.Context, req domain.DataRequest) 
 	selectSQL := fmt.Sprintf("SELECT * FROM `%s`.`%s`%s%s LIMIT ? OFFSET ?", escapeIdentifier(dbName), escapeIdentifier(req.Table), whereSQL, orderSQL)
 	queryArgs := append(args, limit, offset)
 
-	rows, err := d.db.QueryContext(ctx, selectSQL, queryArgs...)
+	rows, err := db.QueryContext(ctx, selectSQL, queryArgs...)
 	if err != nil {
 		return nil, fmt.Errorf("query failed: %w", err)
 	}
@@ -535,8 +564,14 @@ func (d *MySQLDriver) GetTableData(ctx context.Context, req domain.DataRequest) 
 }
 
 func (d *MySQLDriver) ExecuteQuery(ctx context.Context, query string) ([]domain.QueryResult, error) {
+	db, err := d.getDB()
+	if err != nil {
+		return nil, err
+	}
+
 	d.mu.RLock()
-	defer d.mu.RUnlock()
+	activeDB := d.cfg.Database
+	d.mu.RUnlock()
 
 	start := time.Now()
 	query = strings.TrimSpace(query)
@@ -544,13 +579,38 @@ func (d *MySQLDriver) ExecuteQuery(ctx context.Context, query string) ([]domain.
 		return nil, domain.ErrEmptyQuery
 	}
 
-	rows, err := d.db.QueryContext(ctx, query)
-	if err != nil && d.cfg.Database != "" && strings.Contains(strings.ToLower(err.Error()), "no database selected") {
-		// Auto-recover: select active database on this physical pool connection and retry query
-		_, _ = d.db.ExecContext(ctx, fmt.Sprintf("USE `%s`", escapeIdentifier(d.cfg.Database)))
-		rows, err = d.db.QueryContext(ctx, query)
+	conn, connErr := db.Conn(ctx)
+	if connErr != nil {
+		return nil, fmt.Errorf("failed to acquire mysql connection: %w", connErr)
+	}
+	defer conn.Close()
+
+	if activeDB != "" {
+		_, _ = conn.ExecContext(ctx, fmt.Sprintf("USE `%s`", escapeIdentifier(activeDB)))
 	}
 
+	// Single non-SELECT DML statement without multi-statement separator: use ExecContext to capture RowsAffected
+	upperQuery := strings.ToUpper(query)
+	isSingleDML := !strings.Contains(query, ";") || strings.Count(query, ";") == 1 && strings.HasSuffix(query, ";")
+	if isSingleDML && (strings.HasPrefix(upperQuery, "INSERT ") || strings.HasPrefix(upperQuery, "UPDATE ") || strings.HasPrefix(upperQuery, "DELETE ") || strings.HasPrefix(upperQuery, "REPLACE ")) {
+		res, execErr := conn.ExecContext(ctx, query)
+		if execErr != nil {
+			return []domain.QueryResult{{
+				Error:           execErr.Error(),
+				ExecutionTimeMs: time.Since(start).Milliseconds(),
+			}}, nil
+		}
+		affected, _ := res.RowsAffected()
+		lastID, _ := res.LastInsertId()
+		return []domain.QueryResult{{
+			StatementIndex:  0,
+			RowsAffected:    affected,
+			LastInsertID:    lastID,
+			ExecutionTimeMs: time.Since(start).Milliseconds(),
+		}}, nil
+	}
+
+	rows, err := conn.QueryContext(ctx, query)
 	if err != nil {
 		return []domain.QueryResult{{
 			Error:           err.Error(),
@@ -563,8 +623,16 @@ func (d *MySQLDriver) ExecuteQuery(ctx context.Context, query string) ([]domain.
 	stmtIdx := 0
 
 	for {
-		rawCols, err := rows.Columns()
-		if err == nil && len(rawCols) > 0 {
+		rawCols, colErr := rows.Columns()
+		if colErr != nil {
+			results = append(results, domain.QueryResult{
+				StatementIndex:  stmtIdx,
+				Error:           colErr.Error(),
+				ExecutionTimeMs: time.Since(start).Milliseconds(),
+			})
+			break
+		}
+		if len(rawCols) > 0 {
 			cols := sqlutil.DeduplicateColumnNames(rawCols)
 			colTypes, _ := rows.ColumnTypes()
 			colMetas := make([]domain.ColumnMetadata, len(cols))
@@ -590,16 +658,21 @@ func (d *MySQLDriver) ExecuteQuery(ctx context.Context, query string) ([]domain.
 			}
 			results = append(results, res)
 		} else {
-			// Non-query result (INSERT/UPDATE/DELETE)
-			res := domain.QueryResult{
+			results = append(results, domain.QueryResult{
 				StatementIndex:  stmtIdx,
 				ExecutionTimeMs: time.Since(start).Milliseconds(),
-			}
-			results = append(results, res)
+			})
 		}
 
 		stmtIdx++
 		if !rows.NextResultSet() {
+			if rowsErr := rows.Err(); rowsErr != nil {
+				results = append(results, domain.QueryResult{
+					StatementIndex:  stmtIdx,
+					Error:           rowsErr.Error(),
+					ExecutionTimeMs: time.Since(start).Milliseconds(),
+				})
+			}
 			break
 		}
 	}
@@ -660,8 +733,15 @@ func (d *MySQLDriver) PreviewSQL(ctx context.Context, mutations []domain.RowMuta
 			for _, k := range sortedKeys {
 				setClauses = append(setClauses, fmt.Sprintf("`%s` = %s", escapeIdentifier(k), formatSQLValue(m.Values[k])))
 			}
+			if len(setClauses) == 0 {
+				return nil, fmt.Errorf("no columns specified to update for table %s", m.Table)
+			}
 			for _, k := range sortedPKs {
-				whereClauses = append(whereClauses, fmt.Sprintf("`%s` = %s", escapeIdentifier(k), formatSQLValue(m.PrimaryKeys[k])))
+				if m.PrimaryKeys[k] == nil {
+					whereClauses = append(whereClauses, fmt.Sprintf("`%s` IS NULL", escapeIdentifier(k)))
+				} else {
+					whereClauses = append(whereClauses, fmt.Sprintf("`%s` = %s", escapeIdentifier(k), formatSQLValue(m.PrimaryKeys[k])))
+				}
 			}
 			if len(whereClauses) == 0 {
 				return nil, domain.ErrMissingPrimaryKey
@@ -680,7 +760,11 @@ func (d *MySQLDriver) PreviewSQL(ctx context.Context, mutations []domain.RowMuta
 
 			var whereClauses []string
 			for _, k := range sortedPKs {
-				whereClauses = append(whereClauses, fmt.Sprintf("`%s` = %s", escapeIdentifier(k), formatSQLValue(m.PrimaryKeys[k])))
+				if m.PrimaryKeys[k] == nil {
+					whereClauses = append(whereClauses, fmt.Sprintf("`%s` IS NULL", escapeIdentifier(k)))
+				} else {
+					whereClauses = append(whereClauses, fmt.Sprintf("`%s` = %s", escapeIdentifier(k), formatSQLValue(m.PrimaryKeys[k])))
+				}
 			}
 			if len(whereClauses) == 0 {
 				return nil, domain.ErrMissingPrimaryKey
@@ -693,14 +777,12 @@ func (d *MySQLDriver) PreviewSQL(ctx context.Context, mutations []domain.RowMuta
 }
 
 func (d *MySQLDriver) ApplyMutations(ctx context.Context, mutations []domain.RowMutation) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-
-	if d.db == nil {
-		return fmt.Errorf("connection is closed")
+	db, err := d.getDB()
+	if err != nil {
+		return err
 	}
 
-	tx, err := d.db.BeginTx(ctx, nil)
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)
 	}
@@ -761,16 +843,16 @@ func (d *MySQLDriver) ApplyMutations(ctx context.Context, mutations []domain.Row
 			}
 			sort.Strings(sortedPKs)
 
-			var setClauses, whereClauses []string
+			var setClauses []string
 			var args []interface{}
 			for _, k := range sortedKeys {
 				setClauses = append(setClauses, fmt.Sprintf("`%s` = ?", escapeIdentifier(k)))
 				args = append(args, m.Values[k])
 			}
-			for _, k := range sortedPKs {
-				whereClauses = append(whereClauses, fmt.Sprintf("`%s` = ?", escapeIdentifier(k)))
-				args = append(args, m.PrimaryKeys[k])
+			if len(setClauses) == 0 {
+				return fmt.Errorf("no columns specified to update for table %s", m.Table)
 			}
+			whereClauses := formatMySQLWhereClauses(sortedPKs, m.PrimaryKeys, &args)
 			if len(whereClauses) == 0 {
 				return domain.ErrMissingPrimaryKey
 			}
@@ -788,12 +870,8 @@ func (d *MySQLDriver) ApplyMutations(ctx context.Context, mutations []domain.Row
 			}
 			sort.Strings(sortedPKs)
 
-			var whereClauses []string
 			var args []interface{}
-			for _, k := range sortedPKs {
-				whereClauses = append(whereClauses, fmt.Sprintf("`%s` = ?", escapeIdentifier(k)))
-				args = append(args, m.PrimaryKeys[k])
-			}
+			whereClauses := formatMySQLWhereClauses(sortedPKs, m.PrimaryKeys, &args)
 			if len(whereClauses) == 0 {
 				return domain.ErrMissingPrimaryKey
 			}
@@ -856,6 +934,11 @@ func formatSQLValue(v interface{}) string {
 			return "TRUE"
 		}
 		return "FALSE"
+	case map[string]interface{}, []interface{}:
+		if b, err := json.Marshal(val); err == nil {
+			return formatSQLValue(string(b))
+		}
+		return "NULL"
 	default:
 		return fmt.Sprintf("%v", val)
 	}
@@ -1207,12 +1290,12 @@ func (d *MySQLDriver) streamSQLDumpToFile(ctx context.Context, dbName, version, 
 		domain.ReportProgress(ctx, fmt.Sprintf("Dumping table [%d/%d]: %s", i+1, len(tables), tableName))
 
 		if clean {
-			_, _ = bw.WriteString(fmt.Sprintf("DROP TABLE IF EXISTS `%s`;\n", tableName))
+			_, _ = bw.WriteString(fmt.Sprintf("DROP TABLE IF EXISTS `%s`;\n", escapeIdentifier(tableName)))
 		}
 
 		if includeStructure {
 			var tblName, createSQL string
-			err := d.db.QueryRowContext(ctx, fmt.Sprintf("SHOW CREATE TABLE `%s`.`%s`", dbName, tableName)).Scan(&tblName, &createSQL)
+			err := d.db.QueryRowContext(ctx, fmt.Sprintf("SHOW CREATE TABLE `%s`.`%s`", escapeIdentifier(dbName), escapeIdentifier(tableName))).Scan(&tblName, &createSQL)
 			if err == nil {
 				// Backward-compatibility: MySQL 5.7 does not support utf8mb4_0900 collations
 				if version == "5.7" {
@@ -1224,15 +1307,15 @@ func (d *MySQLDriver) streamSQLDumpToFile(ctx context.Context, dbName, version, 
 		}
 
 		if includeData {
-			dataRows, err := d.db.QueryContext(ctx, fmt.Sprintf("SELECT * FROM `%s`.`%s`", dbName, tableName))
+			dataRows, err := d.db.QueryContext(ctx, fmt.Sprintf("SELECT * FROM `%s`.`%s`", escapeIdentifier(dbName), escapeIdentifier(tableName)))
 			if err == nil {
 				cols, _ := dataRows.Columns()
 				if len(cols) > 0 {
 					colNames := make([]string, len(cols))
 					for i, c := range cols {
-						colNames[i] = fmt.Sprintf("`%s`", c)
+						colNames[i] = fmt.Sprintf("`%s`", escapeIdentifier(c))
 					}
-					header := fmt.Sprintf("INSERT INTO `%s` (%s) VALUES\n", tableName, strings.Join(colNames, ", "))
+					header := fmt.Sprintf("INSERT INTO `%s` (%s) VALUES\n", escapeIdentifier(tableName), strings.Join(colNames, ", "))
 
 					values := make([]interface{}, len(cols))
 					valuePtrs := make([]interface{}, len(cols))
@@ -1240,14 +1323,16 @@ func (d *MySQLDriver) streamSQLDumpToFile(ctx context.Context, dbName, version, 
 						valuePtrs[i] = &values[i]
 					}
 
-					_, _ = bw.WriteString(fmt.Sprintf("LOCK TABLES `%s` WRITE;\n", tableName))
+					_, _ = bw.WriteString(fmt.Sprintf("LOCK TABLES `%s` WRITE;\n", escapeIdentifier(tableName)))
 
 					batchCount := 0
 					totalRows := 0
 					const maxRowsPerInsert = 500
+					var rowScanErr error
 
 					for dataRows.Next() {
 						if err := dataRows.Scan(valuePtrs...); err != nil {
+							rowScanErr = err
 							break
 						}
 
@@ -1274,7 +1359,13 @@ func (d *MySQLDriver) streamSQLDumpToFile(ctx context.Context, dbName, version, 
 						}
 						totalRows++
 					}
+					if rowScanErr == nil {
+						rowScanErr = dataRows.Err()
+					}
 					dataRows.Close()
+					if rowScanErr != nil {
+						return fmt.Errorf("failed dumping data from %s.%s: %w", dbName, tableName, rowScanErr)
+					}
 
 					if batchCount > 0 {
 						_, _ = bw.WriteString(";\n")
@@ -1289,9 +1380,13 @@ func (d *MySQLDriver) streamSQLDumpToFile(ctx context.Context, dbName, version, 
 	}
 
 	_, _ = bw.WriteString("SET FOREIGN_KEY_CHECKS = 1;\n")
-	_ = bw.Flush()
+	if err := bw.Flush(); err != nil {
+		return fmt.Errorf("failed flushing mysql dump buffer: %w", err)
+	}
 	if gw != nil {
-		_ = gw.Close()
+		if err := gw.Close(); err != nil {
+			return fmt.Errorf("failed finalizing mysql gzip dump: %w", err)
+		}
 	}
 
 	domain.ReportProgress(ctx, fmt.Sprintf("SQL dump completed successfully: %s", targetPath))
@@ -1393,9 +1488,11 @@ func (d *MySQLDriver) execMySQLStream(ctx context.Context, dbName string, reader
 		}
 	}
 
-	// Ensure foreign key checks are disabled on this exact pinned session during restore
+	// Ensure foreign key & unique checks are disabled on this exact pinned session during restore
 	_, _ = conn.ExecContext(ctx, "SET FOREIGN_KEY_CHECKS = 0")
+	_, _ = conn.ExecContext(ctx, "SET UNIQUE_CHECKS = 0")
 	defer func() {
+		_, _ = conn.ExecContext(context.Background(), "SET UNIQUE_CHECKS = 1")
 		_, _ = conn.ExecContext(context.Background(), "SET FOREIGN_KEY_CHECKS = 1")
 	}()
 
@@ -1405,17 +1502,16 @@ func (d *MySQLDriver) execMySQLStream(ctx context.Context, dbName string, reader
 }
 
 func (d *MySQLDriver) RestoreDatabaseFromFile(ctx context.Context, version, filePath string) error {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-
-	if d.db == nil {
-		return fmt.Errorf("mysql connection is closed")
+	if _, err := d.getDB(); err != nil {
+		return err
 	}
+
+	d.mu.RLock()
+	cfg := d.cfg
+	tunnel := d.tunnel
+	d.mu.RUnlock()
 
 	dbName := d.resolveDatabase(ctx, "")
-	if dbName != "" {
-		_, _ = d.db.ExecContext(ctx, fmt.Sprintf("USE `%s`", escapeIdentifier(dbName)))
-	}
 
 	file, err := os.Open(filePath)
 	if err != nil {
@@ -1424,7 +1520,7 @@ func (d *MySQLDriver) RestoreDatabaseFromFile(ctx context.Context, version, file
 	defer file.Close()
 
 	var reader io.Reader = file
-	if strings.HasSuffix(filePath, ".gz") {
+	if strings.HasSuffix(strings.ToLower(filePath), ".gz") {
 		gr, err := gzip.NewReader(file)
 		if err != nil {
 			return fmt.Errorf("failed to decompress gzip file: %w", err)
@@ -1435,14 +1531,14 @@ func (d *MySQLDriver) RestoreDatabaseFromFile(ctx context.Context, version, file
 
 	// 1. Try mysql client CLI if installed
 	if mysqlPath, err := locateMySQLBinary("mysql", version); err == nil {
-		host := d.cfg.Host
-		port := d.cfg.Port
+		host := cfg.Host
+		port := cfg.Port
 		if port <= 0 {
 			port = 3306
 		}
-		if d.tunnel != nil {
+		if tunnel != nil {
 			remoteAddr := fmt.Sprintf("%s:%d", host, port)
-			localPort, closeTunnel, err := d.tunnel.ForwardLocal(remoteAddr)
+			localPort, closeTunnel, err := tunnel.ForwardLocal(remoteAddr)
 			if err == nil {
 				defer closeTunnel()
 				host = "127.0.0.1"
@@ -1453,7 +1549,7 @@ func (d *MySQLDriver) RestoreDatabaseFromFile(ctx context.Context, version, file
 		args := []string{
 			"-h", host,
 			"-P", fmt.Sprintf("%d", port),
-			"-u", d.cfg.User,
+			"-u", cfg.User,
 			"--max_allowed_packet=512M",
 		}
 		if dbName != "" {
@@ -1462,7 +1558,7 @@ func (d *MySQLDriver) RestoreDatabaseFromFile(ctx context.Context, version, file
 
 		domain.ReportProgress(ctx, fmt.Sprintf("Starting native mysql restore via %s...", mysqlPath))
 		cmd := exec.CommandContext(ctx, mysqlPath, args...)
-		cmd.Env = append(os.Environ(), fmt.Sprintf("MYSQL_PWD=%s", d.cfg.Password))
+		cmd.Env = append(os.Environ(), fmt.Sprintf("MYSQL_PWD=%s", cfg.Password))
 		cmd.Stdin = reader
 
 		stderr, pipeErr := cmd.StderrPipe()
@@ -1485,7 +1581,7 @@ func (d *MySQLDriver) RestoreDatabaseFromFile(ctx context.Context, version, file
 
 		// Reset reader for direct streaming fallback if CLI failed
 		if _, seekErr := file.Seek(0, io.SeekStart); seekErr == nil {
-			if strings.HasSuffix(filePath, ".gz") {
+			if strings.HasSuffix(strings.ToLower(filePath), ".gz") {
 				if gr, gzErr := gzip.NewReader(file); gzErr == nil {
 					defer gr.Close()
 					reader = gr

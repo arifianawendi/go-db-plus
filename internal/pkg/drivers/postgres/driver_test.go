@@ -161,3 +161,45 @@ func TestFormatSQLValuePG(t *testing.T) {
 		t.Errorf("string escaping failed: got %s", got)
 	}
 }
+
+func TestPostgresPreviewSQLNullWhereAndEmptyUpdate(t *testing.T) {
+	d := &PostgresDriver{}
+	ctx := context.Background()
+
+	stmts, err := d.PreviewSQL(ctx, []domain.RowMutation{
+		{
+			Type:        domain.MutationUpdate,
+			Table:       "logs",
+			Schema:      "public",
+			PrimaryKeys: map[string]interface{}{"id": 10, "deleted_at": nil},
+			Values:      map[string]interface{}{"msg": "updated"},
+		},
+		{
+			Type:        domain.MutationDelete,
+			Table:       "logs",
+			Schema:      "public",
+			PrimaryKeys: map[string]interface{}{"id": 10, "deleted_at": nil},
+		},
+	})
+	if err != nil {
+		t.Fatalf("PreviewSQL failed: %v", err)
+	}
+	if stmts[0] != `UPDATE "public"."logs" SET "msg" = 'updated' WHERE "deleted_at" IS NULL AND "id" = 10;` {
+		t.Errorf("Unexpected UPDATE with NULL where: %s", stmts[0])
+	}
+	if stmts[1] != `DELETE FROM "public"."logs" WHERE "deleted_at" IS NULL AND "id" = 10;` {
+		t.Errorf("Unexpected DELETE with NULL where: %s", stmts[1])
+	}
+
+	_, err = d.PreviewSQL(ctx, []domain.RowMutation{
+		{
+			Type:        domain.MutationUpdate,
+			Table:       "logs",
+			PrimaryKeys: map[string]interface{}{"id": 10},
+			Values:      map[string]interface{}{},
+		},
+	})
+	if err == nil {
+		t.Fatalf("Expected error for empty UPDATE values, got nil")
+	}
+}

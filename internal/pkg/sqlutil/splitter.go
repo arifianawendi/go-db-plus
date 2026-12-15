@@ -10,16 +10,24 @@ import (
 // StatementSplitter parses an SQL stream into individual executable statements.
 // It handles single/double quotes, backticks, comments, and dynamic DELIMITER commands.
 type StatementSplitter struct {
-	reader    *bufio.Reader
-	delimiter string
+	reader         *bufio.Reader
+	delimiter      string
+	delimiterBytes []byte
+	postgresMode   bool
 }
 
 // NewStatementSplitter creates a new StatementSplitter from an io.Reader.
 func NewStatementSplitter(r io.Reader) *StatementSplitter {
 	return &StatementSplitter{
-		reader:    bufio.NewReaderSize(r, 64*1024),
-		delimiter: ";",
+		reader:         bufio.NewReaderSize(r, 64*1024),
+		delimiter:      ";",
+		delimiterBytes: []byte(";"),
 	}
+}
+
+// SetPostgresMode configures PostgreSQL-specific lexing (literal backslashes in single quotes, no '#' line comments).
+func (s *StatementSplitter) SetPostgresMode(enabled bool) {
+	s.postgresMode = enabled
 }
 
 // NextStatement returns the next SQL statement from the stream.
@@ -33,6 +41,7 @@ func (s *StatementSplitter) NextStatement() (string, error) {
 	inLineComment := false
 	inBlockComment := false
 	dollarTag := ""
+	var dollarTagBytes []byte
 
 	for {
 		ch, err := s.reader.ReadByte()
@@ -68,11 +77,21 @@ func (s *StatementSplitter) NextStatement() (string, error) {
 			continue
 		}
 
+		// Handle PostgreSQL Dollar-Quoted Strings ($$...$$ or $tag$...$tag$) before comments/quotes
+		if dollarTag != "" {
+			stmt.WriteByte(ch)
+			if ch == '$' && bytes.HasSuffix(stmt.Bytes(), dollarTagBytes) {
+				dollarTag = ""
+				dollarTagBytes = nil
+			}
+			continue
+		}
+
 		// Handle Quoted Strings & Escapes
 		if inSingleQuote {
 			stmt.WriteByte(ch)
-			if ch == '\\' {
-				// Escape next character inside string
+			if ch == '\\' && !s.postgresMode {
+				// Escape next character inside string (MySQL backslash escapes)
 				if esc, err := s.reader.ReadByte(); err == nil {
 					stmt.WriteByte(esc)
 				}
@@ -91,7 +110,7 @@ func (s *StatementSplitter) NextStatement() (string, error) {
 
 		if inDoubleQuote {
 			stmt.WriteByte(ch)
-			if ch == '\\' {
+			if ch == '\\' && !s.postgresMode {
 				if esc, err := s.reader.ReadByte(); err == nil {
 					stmt.WriteByte(esc)
 				}
@@ -121,8 +140,8 @@ func (s *StatementSplitter) NextStatement() (string, error) {
 			continue
 		}
 
-		// Check start of Line Comment (-- or #)
-		if ch == '#' {
+		// Check start of Line Comment (-- or # in MySQL)
+		if ch == '#' && !s.postgresMode {
 			inLineComment = true
 			continue
 		}
@@ -130,8 +149,6 @@ func (s *StatementSplitter) NextStatement() (string, error) {
 			next, err := s.reader.Peek(1)
 			if err == nil && next[0] == '-' {
 				_, _ = s.reader.ReadByte()
-				// MySQL requires a space/control char after -- for line comment,
-				// but many dump formats adhere to general -- comments
 				inLineComment = true
 				continue
 			}
@@ -142,8 +159,6 @@ func (s *StatementSplitter) NextStatement() (string, error) {
 			next, err := s.reader.Peek(1)
 			if err == nil && next[0] == '*' {
 				_, _ = s.reader.ReadByte()
-				// MySQL specific: /*!50001 ... */ conditional comments should be executed or skipped
-				// For dump restore, if it starts with /*!, we can preserve it as part of statement!
 				next2, err2 := s.reader.Peek(1)
 				if err2 == nil && next2[0] == '!' {
 					// MySQL conditional execution comment, keep it as SQL
@@ -155,15 +170,6 @@ func (s *StatementSplitter) NextStatement() (string, error) {
 					continue
 				}
 			}
-		}
-
-		// Handle PostgreSQL Dollar-Quoted Strings ($$...$$ or $tag$...$tag$)
-		if dollarTag != "" {
-			stmt.WriteByte(ch)
-			if ch == '$' && strings.HasSuffix(stmt.String(), dollarTag) {
-				dollarTag = ""
-			}
-			continue
 		}
 
 		// Check start of Quotes
@@ -185,6 +191,7 @@ func (s *StatementSplitter) NextStatement() (string, error) {
 		if ch == '$' {
 			if tag, ok := s.tryReadDollarTag(); ok {
 				dollarTag = tag
+				dollarTagBytes = []byte(tag)
 				stmt.WriteString(tag)
 				continue
 			}
@@ -192,28 +199,31 @@ func (s *StatementSplitter) NextStatement() (string, error) {
 
 		stmt.WriteByte(ch)
 
-		// Check DELIMITER command at start of statement
-		current := stmt.String()
-		trimmedCurr := strings.TrimSpace(current)
-		if strings.HasPrefix(strings.ToUpper(trimmedCurr), "DELIMITER ") {
-			if ch == '\n' {
+		// Check DELIMITER command only on newline for short lines (O(1) on large INSERTs)
+		if ch == '\n' && stmt.Len() <= 128 {
+			trimmedCurr := strings.TrimSpace(stmt.String())
+			if len(trimmedCurr) >= 10 && strings.EqualFold(trimmedCurr[:10], "DELIMITER ") {
 				parts := strings.Fields(trimmedCurr)
 				if len(parts) >= 2 {
 					s.delimiter = parts[1]
+					s.delimiterBytes = []byte(s.delimiter)
 				}
 				stmt.Reset()
 				continue
 			}
 		}
 
-		// Check Delimiter match
-		if strings.HasSuffix(current, s.delimiter) {
-			raw := current[:len(current)-len(s.delimiter)]
-			trimmed := strings.TrimSpace(raw)
-			if len(trimmed) > 0 {
-				return trimmed, nil
+		// Check Delimiter match only when the last byte matches (zero-copy via stmt.Bytes())
+		if len(s.delimiterBytes) > 0 && ch == s.delimiterBytes[len(s.delimiterBytes)-1] {
+			bufBytes := stmt.Bytes()
+			if bytes.HasSuffix(bufBytes, s.delimiterBytes) {
+				raw := string(bufBytes[:len(bufBytes)-len(s.delimiterBytes)])
+				trimmed := strings.TrimSpace(raw)
+				if len(trimmed) > 0 {
+					return trimmed, nil
+				}
+				stmt.Reset()
 			}
-			stmt.Reset()
 		}
 	}
 }

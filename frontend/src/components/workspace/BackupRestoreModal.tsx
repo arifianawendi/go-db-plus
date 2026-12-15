@@ -46,6 +46,17 @@ export const BackupRestoreModal: React.FC<Props> = ({
   const logsEndRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
+    if (!isOpen) return;
+    setBackupSuccess(null);
+    setBackupError(null);
+    setRestoreResult(null);
+    setProgressLogs([]);
+    setRestoreFile(null);
+    setRestoreFilePath(null);
+    if (session.driver !== 'postgres') {
+      setDumpFormat('sql');
+    }
+
     const unsub = EventsOn('db:progress', (msg: string) => {
       setProgressLogs(prev => {
         const next = [...prev, msg];
@@ -55,7 +66,7 @@ export const BackupRestoreModal: React.FC<Props> = ({
     return () => {
       if (unsub) unsub();
     };
-  }, []);
+  }, [isOpen, session.sessionId, session.driver]);
 
   useEffect(() => {
     if (logsEndRef.current) {
@@ -155,7 +166,8 @@ export const BackupRestoreModal: React.FC<Props> = ({
       }
 
       if (!restoreFile) return;
-      const isCustomDump = restoreFile.name.endsWith('.dump');
+      const lowerName = restoreFile.name.toLowerCase();
+      const isCustomDump = lowerName.endsWith('.dump');
       if (isCustomDump) {
         if (session.driver !== 'postgres') {
           throw new Error('Custom archive (.dump) format is only supported for PostgreSQL databases.');
@@ -177,7 +189,7 @@ export const BackupRestoreModal: React.FC<Props> = ({
       }
 
       let sqlText = '';
-      if (restoreFile.name.endsWith('.gz')) {
+      if (lowerName.endsWith('.gz')) {
         const buffer = await restoreFile.arrayBuffer();
         const bytes = new Uint8Array(buffer);
         let bin = '';

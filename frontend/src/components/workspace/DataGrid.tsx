@@ -49,6 +49,7 @@ export const DataGrid: React.FC<Props> = ({
   tableName,
   stagedRows,
   onStageChange,
+  onClearTableStaging,
   onCommit,
   onDiscard,
   onTableRenamed,
@@ -166,16 +167,31 @@ export const DataGrid: React.FC<Props> = ({
     }
   };
 
-  // Single unified data loading effect (prevents competing requests when jumping via foreign key)
+  // Apply initialFilter only when initialFilter changes
   useEffect(() => {
     if (initialFilter && initialFilter.column) {
       setFilters([initialFilter]);
       setShowFilterBar(true);
-      loadData([initialFilter]);
-    } else {
-      loadData(filters);
     }
-  }, [session.sessionId, schema, tableName, page, pageSize, sorts, initialFilter]);
+  }, [initialFilter]);
+
+  // Single unified data loading effect
+  useEffect(() => {
+    loadData(filters);
+  }, [session.sessionId, schema, tableName, page, pageSize, sorts]);
+
+  // Rehydrate unsaved localNewRows when returning to a table tab
+  useEffect(() => {
+    const stagedInserts: Record<string, any>[] = [];
+    stagedRows.forEach(m => {
+      if (m.type === 'insert' && (m.schema || '') === (schema || '') && m.table === tableName && m.primaryKeys?._tempKey) {
+        stagedInserts.push({ _tempKey: m.primaryKeys._tempKey, ...(m.values || {}) });
+      }
+    });
+    if (stagedInserts.length > 0 && localNewRows.length === 0) {
+      setLocalNewRows(stagedInserts);
+    }
+  }, [schema, tableName]);
 
   // Listen for commit events to clear new rows and refresh from database
   useEffect(() => {
@@ -217,24 +233,41 @@ export const DataGrid: React.FC<Props> = ({
     return pks;
   };
 
-  const getRowKey = (row: Record<string, any>, idx: number) => {
+  const tableStagedCount = useMemo(() => {
+    let count = 0;
+    stagedRows.forEach(m => {
+      if ((m.schema || '') === (schema || '') && m.table === tableName) {
+        count++;
+      }
+    });
+    return count;
+  }, [stagedRows, schema, tableName]);
+
+  const getRowKey = (row: Record<string, any>, _idx: number) => {
     if (row._tempKey) {
-      return `${tableName}::${JSON.stringify({ _tempKey: row._tempKey })}`;
+      return `${schema || ''}::${tableName}::${JSON.stringify({ _tempKey: row._tempKey })}`;
     }
     const pks = getRowPrimaryKeys(row);
-    return `${tableName}::${JSON.stringify(pks)}`;
+    return `${schema || ''}::${tableName}::${JSON.stringify(pks)}`;
   };
 
-  const getRowState = (row: Record<string, any>, idx: number): 'clean' | 'update' | 'insert' | 'delete' => {
+  const findStagedMutation = (row: Record<string, any>, idx: number): domain.RowMutation | undefined => {
     const key = getRowKey(row, idx);
     let staged = stagedRows.get(key);
-    if (!staged) {
+    if (!staged && !row._tempKey) {
       const pks = getRowPrimaryKeys(row);
       const pkKeys = Object.keys(pks);
       if (pkKeys.length > 0) {
         for (const mutation of stagedRows.values()) {
-          if (mutation.table === tableName && mutation.primaryKeys) {
-            const matches = pkKeys.every(k => String(mutation.primaryKeys[k] ?? '') === String(pks[k] ?? ''));
+          if ((mutation.schema || '') === (schema || '') && mutation.table === tableName && mutation.primaryKeys) {
+            const matches = pkKeys.every(k => {
+              const mv = mutation.primaryKeys[k];
+              const rv = pks[k];
+              if (mv === null || mv === undefined || rv === null || rv === undefined) {
+                return mv === rv;
+              }
+              return String(mv) === String(rv);
+            });
             if (matches) {
               staged = mutation;
               break;
@@ -243,6 +276,19 @@ export const DataGrid: React.FC<Props> = ({
         }
       }
     }
+    return staged;
+  };
+
+  const getDisplayCellValue = (row: Record<string, any>, colName: string, rowIdx: number) => {
+    const staged = findStagedMutation(row, rowIdx);
+    if (staged?.values && Object.prototype.hasOwnProperty.call(staged.values, colName)) {
+      return staged.values[colName];
+    }
+    return row[colName];
+  };
+
+  const getRowState = (row: Record<string, any>, idx: number): 'clean' | 'update' | 'insert' | 'delete' => {
+    const staged = findStagedMutation(row, idx);
     if (staged) {
       return staged.type as any;
     }
@@ -259,66 +305,86 @@ export const DataGrid: React.FC<Props> = ({
     setCellEditValue(strVal);
   };
 
-  const handleSaveCellEdit = () => {
-    if (!editingCell) return;
-    const { rowIdx, colName } = editingCell;
+  const stageCellMutation = (rowIdx: number, colName: string, nextValue: any, isFromTextInput: boolean) => {
     const row = allRows[rowIdx];
     if (!row) return;
 
-    const originalVal = row[colName];
-    if (originalVal === undefined && cellEditValue === '') {
-      setEditingCell(null);
-      return;
-    }
-    if (originalVal !== undefined && String(originalVal ?? '') === cellEditValue) {
-      setEditingCell(null);
-      return;
-    }
+    const dbOriginalVal = row[colName];
+    const existingMutation = findStagedMutation(row, rowIdx);
 
-    const rowKey = getRowKey(row, rowIdx);
-    const existingMutation = stagedRows.get(rowKey);
-
-    let updatedMutation: domain.RowMutation;
-    if (existingMutation) {
+    if (row._tempKey) {
+      if (isFromTextInput && dbOriginalVal === undefined && nextValue === '') {
+        return;
+      }
       const newValues = {
-        ...existingMutation.values,
-        [colName]: cellEditValue,
+        ...(existingMutation?.values || {}),
+        [colName]: nextValue,
       };
       delete newValues._tempKey;
-      updatedMutation = new domain.RowMutation({
-        ...existingMutation,
-        values: newValues,
-      });
-    } else if (row._tempKey) {
-      updatedMutation = new domain.RowMutation({
+      const updatedMutation = new domain.RowMutation({
         type: 'insert',
         table: tableName,
         schema,
         primaryKeyColumns: primaryKeyCols,
         primaryKeys: { _tempKey: row._tempKey },
-        values: {
-          [colName]: cellEditValue,
-        },
+        values: newValues,
       });
-    } else {
-      updatedMutation = new domain.RowMutation({
-        type: 'update',
-        table: tableName,
-        schema,
-        primaryKeyColumns: primaryKeyCols,
-        primaryKeys: getRowPrimaryKeys(row),
-        originalValues: { ...row },
-        values: {
-          [colName]: cellEditValue,
-        },
-      });
+      setLocalNewRows(prev => prev.map(r => r._tempKey === row._tempKey ? { ...r, [colName]: nextValue } : r));
+      onStageChange([updatedMutation]);
+      return;
     }
 
-    row[colName] = cellEditValue;
-    if (row._tempKey) {
-      setLocalNewRows(prev => prev.map(r => r._tempKey === row._tempKey ? { ...r, [colName]: cellEditValue } : r));
+    const matchesOriginal = isFromTextInput
+      ? String(dbOriginalVal ?? '') === nextValue
+      : dbOriginalVal === nextValue;
+
+    if (existingMutation) {
+      const newValues = { ...(existingMutation.values || {}) };
+      delete newValues._tempKey;
+      if (matchesOriginal) {
+        delete newValues[colName];
+      } else {
+        newValues[colName] = nextValue;
+      }
+
+      if (Object.keys(newValues).length === 0) {
+        onStageChange([new domain.RowMutation({
+          type: 'clean',
+          table: tableName,
+          schema,
+          primaryKeyColumns: primaryKeyCols,
+          primaryKeys: getRowPrimaryKeys(row),
+        })]);
+        return;
+      }
+
+      onStageChange([new domain.RowMutation({
+        ...existingMutation,
+        type: 'update',
+        values: newValues,
+      })]);
+      return;
     }
-    onStageChange([updatedMutation]);
+
+    if (matchesOriginal) return;
+
+    onStageChange([new domain.RowMutation({
+      type: 'update',
+      table: tableName,
+      schema,
+      primaryKeyColumns: primaryKeyCols,
+      primaryKeys: getRowPrimaryKeys(row),
+      originalValues: { ...row },
+      values: {
+        [colName]: nextValue,
+      },
+    })]);
+  };
+
+  const handleSaveCellEdit = () => {
+    if (!editingCell) return;
+    const { rowIdx, colName } = editingCell;
+    stageCellMutation(rowIdx, colName, cellEditValue, true);
     setEditingCell(null);
   };
 
@@ -442,13 +508,8 @@ export const DataGrid: React.FC<Props> = ({
 
     if (tempKeysToRemove.size > 0) {
       setLocalNewRows(prev => prev.filter(r => !tempKeysToRemove.has(r._tempKey)));
-      setSelectedRowIndices(prev => {
-        const next = new Set(prev);
-        indices.forEach(idx => {
-          if (allRows[idx]?._tempKey) next.delete(idx);
-        });
-        return next;
-      });
+      setSelectedRowIndices(new Set());
+      setLastSelectedRowIndex(null);
     }
 
     const allExistingAlreadyDeleted =
@@ -486,7 +547,11 @@ export const DataGrid: React.FC<Props> = ({
     setSelectedRowIndices(new Set());
     setLastSelectedRowIndex(null);
     setEditingCell(null);
-    onDiscard?.();
+    if (onClearTableStaging) {
+      onClearTableStaging();
+    } else {
+      onDiscard?.();
+    }
     loadData();
   };
 
@@ -505,7 +570,7 @@ export const DataGrid: React.FC<Props> = ({
         e.preventDefault();
         loadData();
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
-        if (stagedRows.size > 0 || localNewRows.length > 0) {
+        if (tableStagedCount > 0 || localNewRows.length > 0) {
           e.preventDefault();
           e.stopPropagation();
           onCommit?.();
@@ -550,9 +615,7 @@ export const DataGrid: React.FC<Props> = ({
   const handleRemoveFilter = (idx: number) => {
     const updated = filters.filter((_, i) => i !== idx);
     setFilters(updated);
-    if (updated.length === 0) {
-      loadData([]);
-    }
+    loadData(updated);
   };
 
   // Virtualizer with padding top/bottom
@@ -618,54 +681,7 @@ export const DataGrid: React.FC<Props> = ({
   }
 
   const handleSetCellValue = (rowIdx: number, colName: string, value: any) => {
-    const row = allRows[rowIdx];
-    if (!row) return;
-
-    row[colName] = value;
-    if (row._tempKey) {
-      setLocalNewRows(prev => prev.map(r => r._tempKey === row._tempKey ? { ...r, [colName]: value } : r));
-    }
-
-    const rowKey = getRowKey(row, rowIdx);
-    const existingMutation = stagedRows.get(rowKey);
-
-    let updatedMutation: domain.RowMutation;
-    if (existingMutation) {
-      const newValues = {
-        ...existingMutation.values,
-        [colName]: value,
-      };
-      delete newValues._tempKey;
-      updatedMutation = new domain.RowMutation({
-        ...existingMutation,
-        values: newValues,
-      });
-    } else if (row._tempKey) {
-      updatedMutation = new domain.RowMutation({
-        type: 'insert',
-        table: tableName,
-        schema,
-        primaryKeyColumns: primaryKeyCols,
-        primaryKeys: { _tempKey: row._tempKey },
-        values: {
-          [colName]: value,
-        },
-      });
-    } else {
-      updatedMutation = new domain.RowMutation({
-        type: 'update',
-        table: tableName,
-        schema,
-        primaryKeyColumns: primaryKeyCols,
-        primaryKeys: getRowPrimaryKeys(row),
-        originalValues: { ...row },
-        values: {
-          [colName]: value,
-        },
-      });
-    }
-
-    onStageChange([updatedMutation]);
+    stageCellMutation(rowIdx, colName, value, false);
   };
 
   return (
@@ -719,7 +735,7 @@ export const DataGrid: React.FC<Props> = ({
           </button>
 
           {/* Staged Changes Actions directly on Toolbar */}
-          {(stagedRows.size > 0 || localNewRows.length > 0) && (
+          {(tableStagedCount > 0 || localNewRows.length > 0) && (
             <div className="flex items-center space-x-1.5 ml-2 pl-2 border-l border-slate-200 dark:border-[#2c313a]">
               <button
                 onClick={onCommit}
@@ -727,7 +743,7 @@ export const DataGrid: React.FC<Props> = ({
                 title="Commit Changes to Database"
               >
                 <Save className="w-3.5 h-3.5" />
-                <span>Save ({stagedRows.size})</span>
+                <span>Save ({tableStagedCount || localNewRows.length})</span>
               </button>
               <button
                 onClick={handleCancelChanges}
@@ -1011,7 +1027,7 @@ export const DataGrid: React.FC<Props> = ({
 
                     {/* Data Cells */}
                     {columns.map(col => {
-                      const val = row[col];
+                      const val = getDisplayCellValue(row, col, rowIdx);
                       const isEditing = editingCell?.rowIdx === rowIdx && editingCell?.colName === col;
                       const fkInfo = fkMap.get(col);
                       const hasFk = Boolean(fkInfo && val !== null && val !== undefined && String(val).trim() !== '');

@@ -446,9 +446,41 @@ func (d *PostgresDriver) GetTableStructure(ctx context.Context, schema, table st
 	return structure, nil
 }
 
-func (d *PostgresDriver) GetTableData(ctx context.Context, req domain.DataRequest) (*domain.DataResponse, error) {
+func (d *PostgresDriver) getPool() (*pgxpool.Pool, error) {
 	d.mu.RLock()
-	defer d.mu.RUnlock()
+	pool := d.pool
+	d.mu.RUnlock()
+	if pool == nil {
+		return nil, fmt.Errorf("postgres connection pool is closed")
+	}
+	return pool, nil
+}
+
+func shellQuotePG(arg string) string {
+	return "'" + strings.ReplaceAll(arg, "'", "'\\''") + "'"
+}
+
+func formatPGWhereClauses(keys []string, vals map[string]interface{}, startIdx int, args *[]interface{}) []string {
+	clauses := make([]string, 0, len(keys))
+	idx := startIdx
+	for _, k := range keys {
+		v := vals[k]
+		if v == nil {
+			clauses = append(clauses, fmt.Sprintf("\"%s\" IS NULL", escapeIdentifierPG(k)))
+		} else {
+			clauses = append(clauses, fmt.Sprintf("\"%s\" = $%d", escapeIdentifierPG(k), idx))
+			*args = append(*args, v)
+			idx++
+		}
+	}
+	return clauses
+}
+
+func (d *PostgresDriver) GetTableData(ctx context.Context, req domain.DataRequest) (*domain.DataResponse, error) {
+	pool, err := d.getPool()
+	if err != nil {
+		return nil, err
+	}
 
 	start := time.Now()
 	schema := req.Schema
@@ -495,7 +527,9 @@ func (d *PostgresDriver) GetTableData(ctx context.Context, req domain.DataReques
 	// Count total rows
 	var totalRows int64
 	countSQL := fmt.Sprintf("SELECT COUNT(*) FROM \"%s\".\"%s\"%s", escapeIdentifierPG(schema), escapeIdentifierPG(req.Table), whereSQL)
-	_ = d.pool.QueryRow(ctx, countSQL, args...).Scan(&totalRows)
+	if countErr := pool.QueryRow(ctx, countSQL, args...).Scan(&totalRows); countErr != nil {
+		return nil, fmt.Errorf("failed to count postgres rows: %w", countErr)
+	}
 
 	// Order by
 	var orderClauses []string
@@ -524,7 +558,7 @@ func (d *PostgresDriver) GetTableData(ctx context.Context, req domain.DataReques
 		escapeIdentifierPG(schema), escapeIdentifierPG(req.Table), whereSQL, orderSQL, argIdx, argIdx+1)
 	args = append(args, limit, offset)
 
-	rows, err := d.pool.Query(ctx, selectSQL, args...)
+	rows, err := pool.Query(ctx, selectSQL, args...)
 	if err != nil {
 		return nil, fmt.Errorf("postgres query failed: %w", err)
 	}
@@ -573,70 +607,113 @@ func (d *PostgresDriver) GetTableData(ctx context.Context, req domain.DataReques
 }
 
 func (d *PostgresDriver) ExecuteQuery(ctx context.Context, query string) ([]domain.QueryResult, error) {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
+	pool, err := d.getPool()
+	if err != nil {
+		return nil, err
+	}
 
-	start := time.Now()
 	query = strings.TrimSpace(query)
 	if query == "" {
 		return nil, domain.ErrEmptyQuery
 	}
 
-	rows, err := d.pool.Query(ctx, query)
-	if err != nil {
-		return []domain.QueryResult{{
-			Error:           err.Error(),
-			ExecutionTimeMs: time.Since(start).Milliseconds(),
-		}}, nil
-	}
-	defer rows.Close()
-
-	fds := rows.FieldDescriptions()
-	rawColNames := make([]string, len(fds))
-	for i, fd := range fds {
-		rawColNames[i] = string(fd.Name)
-	}
-	colNames := sqlutil.DeduplicateColumnNames(rawColNames)
-	colMetas := make([]domain.ColumnMetadata, len(fds))
-	colTypes := make([]string, len(fds))
+	splitter := sqlutil.NewStatementSplitter(strings.NewReader(query))
+	splitter.SetPostgresMode(true)
 	typeMap := pgtype.NewMap()
 
-	for i, fd := range fds {
-		typeName := ""
-		if dt, ok := typeMap.TypeForOID(fd.DataTypeOID); ok {
-			typeName = dt.Name
+	var results []domain.QueryResult
+	stmtIdx := 0
+
+	for {
+		stmt, splitErr := splitter.NextStatement()
+		if splitErr != nil {
+			if splitErr == io.EOF {
+				break
+			}
+			results = append(results, domain.QueryResult{
+				StatementIndex: stmtIdx,
+				Error:          splitErr.Error(),
+			})
+			break
 		}
-		colTypes[i] = typeName
-		colMetas[i] = domain.ColumnMetadata{
-			Name:         colNames[i],
-			DatabaseType: typeName,
+
+		trimmed := strings.TrimSpace(stmt)
+		if trimmed == "" {
+			continue
 		}
+
+		stmtStart := time.Now()
+		rows, qErr := pool.Query(ctx, trimmed)
+		if qErr != nil {
+			results = append(results, domain.QueryResult{
+				StatementIndex:  stmtIdx,
+				Error:           qErr.Error(),
+				ExecutionTimeMs: time.Since(stmtStart).Milliseconds(),
+			})
+			break
+		}
+
+		fds := rows.FieldDescriptions()
+		rawColNames := make([]string, len(fds))
+		for i, fd := range fds {
+			rawColNames[i] = string(fd.Name)
+		}
+		colNames := sqlutil.DeduplicateColumnNames(rawColNames)
+		colMetas := make([]domain.ColumnMetadata, len(fds))
+		colTypes := make([]string, len(fds))
+
+		for i, fd := range fds {
+			typeName := ""
+			if dt, ok := typeMap.TypeForOID(fd.DataTypeOID); ok {
+				typeName = dt.Name
+			}
+			colTypes[i] = typeName
+			colMetas[i] = domain.ColumnMetadata{
+				Name:         colNames[i],
+				DatabaseType: typeName,
+			}
+		}
+
+		var resultRows []map[string]interface{}
+		var rowErr error
+		for rows.Next() {
+			values, valErr := rows.Values()
+			if valErr != nil {
+				rowErr = valErr
+				break
+			}
+			rowMap := make(map[string]interface{})
+			for i, col := range colNames {
+				rowMap[col] = formatPGValue(values[i], colTypes[i])
+			}
+			resultRows = append(resultRows, rowMap)
+		}
+		if rowErr == nil {
+			rowErr = rows.Err()
+		}
+		tag := rows.CommandTag()
+		rows.Close()
+
+		if rowErr != nil {
+			results = append(results, domain.QueryResult{
+				StatementIndex:  stmtIdx,
+				Error:           rowErr.Error(),
+				ExecutionTimeMs: time.Since(stmtStart).Milliseconds(),
+			})
+			break
+		}
+
+		results = append(results, domain.QueryResult{
+			StatementIndex:  stmtIdx,
+			Columns:         colMetas,
+			Rows:            resultRows,
+			RowsAffected:    tag.RowsAffected(),
+			ExecutionTimeMs: time.Since(stmtStart).Milliseconds(),
+		})
+		stmtIdx++
 	}
 
-	var resultRows []map[string]interface{}
-	for rows.Next() {
-		values, err := rows.Values()
-		if err != nil {
-			return []domain.QueryResult{{
-				Error:           err.Error(),
-				ExecutionTimeMs: time.Since(start).Milliseconds(),
-			}}, nil
-		}
-		rowMap := make(map[string]interface{})
-		for i, col := range colNames {
-			rowMap[col] = formatPGValue(values[i], colTypes[i])
-		}
-		resultRows = append(resultRows, rowMap)
-	}
-
-	tag := rows.CommandTag()
-	return []domain.QueryResult{{
-		StatementIndex:  0,
-		Columns:         colMetas,
-		Rows:            resultRows,
-		RowsAffected:    tag.RowsAffected(),
-		ExecutionTimeMs: time.Since(start).Milliseconds(),
-	}}, nil
+	return results, nil
 }
 
 func (d *PostgresDriver) PreviewSQL(ctx context.Context, mutations []domain.RowMutation) ([]string, error) {
@@ -692,8 +769,15 @@ func (d *PostgresDriver) PreviewSQL(ctx context.Context, mutations []domain.RowM
 			for _, k := range sortedKeys {
 				setClauses = append(setClauses, fmt.Sprintf("\"%s\" = %s", escapeIdentifierPG(k), formatSQLValuePG(m.Values[k])))
 			}
+			if len(setClauses) == 0 {
+				return nil, fmt.Errorf("no columns specified to update for table %s", m.Table)
+			}
 			for _, k := range sortedPKs {
-				whereClauses = append(whereClauses, fmt.Sprintf("\"%s\" = %s", escapeIdentifierPG(k), formatSQLValuePG(m.PrimaryKeys[k])))
+				if m.PrimaryKeys[k] == nil {
+					whereClauses = append(whereClauses, fmt.Sprintf("\"%s\" IS NULL", escapeIdentifierPG(k)))
+				} else {
+					whereClauses = append(whereClauses, fmt.Sprintf("\"%s\" = %s", escapeIdentifierPG(k), formatSQLValuePG(m.PrimaryKeys[k])))
+				}
 			}
 			if len(whereClauses) == 0 {
 				return nil, domain.ErrMissingPrimaryKey
@@ -712,7 +796,11 @@ func (d *PostgresDriver) PreviewSQL(ctx context.Context, mutations []domain.RowM
 
 			var whereClauses []string
 			for _, k := range sortedPKs {
-				whereClauses = append(whereClauses, fmt.Sprintf("\"%s\" = %s", escapeIdentifierPG(k), formatSQLValuePG(m.PrimaryKeys[k])))
+				if m.PrimaryKeys[k] == nil {
+					whereClauses = append(whereClauses, fmt.Sprintf("\"%s\" IS NULL", escapeIdentifierPG(k)))
+				} else {
+					whereClauses = append(whereClauses, fmt.Sprintf("\"%s\" = %s", escapeIdentifierPG(k), formatSQLValuePG(m.PrimaryKeys[k])))
+				}
 			}
 			if len(whereClauses) == 0 {
 				return nil, domain.ErrMissingPrimaryKey
@@ -725,14 +813,12 @@ func (d *PostgresDriver) PreviewSQL(ctx context.Context, mutations []domain.RowM
 }
 
 func (d *PostgresDriver) ApplyMutations(ctx context.Context, mutations []domain.RowMutation) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-
-	if d.pool == nil {
-		return fmt.Errorf("connection is closed")
+	pool, err := d.getPool()
+	if err != nil {
+		return err
 	}
 
-	tx, err := d.pool.Begin(ctx)
+	tx, err := pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to begin postgres transaction: %w", err)
 	}
@@ -795,7 +881,7 @@ func (d *PostgresDriver) ApplyMutations(ctx context.Context, mutations []domain.
 			}
 			sort.Strings(sortedPKs)
 
-			var setClauses, whereClauses []string
+			var setClauses []string
 			var args []interface{}
 			idx := 1
 			for _, k := range sortedKeys {
@@ -803,11 +889,10 @@ func (d *PostgresDriver) ApplyMutations(ctx context.Context, mutations []domain.
 				args = append(args, m.Values[k])
 				idx++
 			}
-			for _, k := range sortedPKs {
-				whereClauses = append(whereClauses, fmt.Sprintf("\"%s\" = $%d", escapeIdentifierPG(k), idx))
-				args = append(args, m.PrimaryKeys[k])
-				idx++
+			if len(setClauses) == 0 {
+				return fmt.Errorf("no columns specified to update for table %s", m.Table)
 			}
+			whereClauses := formatPGWhereClauses(sortedPKs, m.PrimaryKeys, idx, &args)
 			if len(whereClauses) == 0 {
 				return domain.ErrMissingPrimaryKey
 			}
@@ -825,14 +910,8 @@ func (d *PostgresDriver) ApplyMutations(ctx context.Context, mutations []domain.
 			}
 			sort.Strings(sortedPKs)
 
-			var whereClauses []string
 			var args []interface{}
-			idx := 1
-			for _, k := range sortedPKs {
-				whereClauses = append(whereClauses, fmt.Sprintf("\"%s\" = $%d", escapeIdentifierPG(k), idx))
-				args = append(args, m.PrimaryKeys[k])
-				idx++
-			}
+			whereClauses := formatPGWhereClauses(sortedPKs, m.PrimaryKeys, 1, &args)
 			if len(whereClauses) == 0 {
 				return domain.ErrMissingPrimaryKey
 			}
@@ -1237,7 +1316,9 @@ func (d *PostgresDriver) DumpDatabaseCustom(ctx context.Context, format, version
 
 func (d *PostgresDriver) DumpDatabaseToPath(ctx context.Context, version, targetPath, format string, includeStructure, includeData, noOwner, clean, compress bool) error {
 	d.mu.RLock()
-	defer d.mu.RUnlock()
+	cfg := d.cfg
+	tunnel := d.tunnel
+	d.mu.RUnlock()
 
 	if strings.HasSuffix(strings.ToLower(targetPath), ".gz") {
 		compress = true
@@ -1248,22 +1329,22 @@ func (d *PostgresDriver) DumpDatabaseToPath(ctx context.Context, version, target
 	// Handle Custom Binary Format (.dump)
 	if isCustom {
 		// 1. Remote SSH Streaming Dump
-		if d.tunnel != nil && d.tunnel.HasRemoteCommand(ctx, "pg_dump") {
+		if tunnel != nil && tunnel.HasRemoteCommand(ctx, "pg_dump") {
 			domain.ReportProgress(ctx, "Discovered native pg_dump on remote server. Initiating remote stream (custom format)...")
-			remoteHost := d.cfg.Host
+			remoteHost := cfg.Host
 			if remoteHost == "" {
 				remoteHost = "127.0.0.1"
 			}
-			remotePort := d.cfg.Port
+			remotePort := cfg.Port
 			if remotePort <= 0 {
 				remotePort = 5432
 			}
 			remoteArgs := []string{
 				"pg_dump",
-				"-h", remoteHost,
+				"-h", shellQuotePG(remoteHost),
 				"-p", fmt.Sprintf("%d", remotePort),
-				"-U", d.cfg.User,
-				"-d", d.cfg.Database,
+				"-U", shellQuotePG(cfg.User),
+				"-d", shellQuotePG(cfg.Database),
 				"-F", "c",
 				"-b",
 				"-v",
@@ -1275,9 +1356,8 @@ func (d *PostgresDriver) DumpDatabaseToPath(ctx context.Context, version, target
 				remoteArgs = append(remoteArgs, "-O")
 			}
 			remoteCmdStr := strings.Join(remoteArgs, " ")
-			if d.cfg.Password != "" {
-				escapedPwd := strings.ReplaceAll(d.cfg.Password, "'", "'\\''")
-				remoteCmdStr = fmt.Sprintf("PGPASSWORD='%s' %s", escapedPwd, remoteCmdStr)
+			if cfg.Password != "" {
+				remoteCmdStr = fmt.Sprintf("PGPASSWORD=%s %s", shellQuotePG(cfg.Password), remoteCmdStr)
 			}
 
 			outFile, err := os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
@@ -1287,7 +1367,7 @@ func (d *PostgresDriver) DumpDatabaseToPath(ctx context.Context, version, target
 			defer outFile.Close()
 
 			domain.ReportProgress(ctx, "Executing remote pg_dump stream...")
-			err = d.tunnel.StreamRemoteCommand(ctx, remoteCmdStr, outFile, func(bytesWritten, speedBytesPerSec int64) {
+			err = tunnel.StreamRemoteCommand(ctx, remoteCmdStr, outFile, func(bytesWritten, speedBytesPerSec int64) {
 				domain.ReportProgress(ctx, fmt.Sprintf("Streaming from remote: %s (%s/s)", formatBytes(bytesWritten), formatBytes(speedBytesPerSec)))
 			})
 			if err == nil {
@@ -1304,11 +1384,14 @@ func (d *PostgresDriver) DumpDatabaseToPath(ctx context.Context, version, target
 		if err != nil {
 			return err
 		}
-		host := d.cfg.Host
-		port := d.cfg.Port
-		if d.tunnel != nil {
-			remoteAddr := fmt.Sprintf("%s:%d", d.cfg.Host, d.cfg.Port)
-			localPort, closeTunnel, err := d.tunnel.ForwardLocal(remoteAddr)
+		host := cfg.Host
+		port := cfg.Port
+		if port <= 0 {
+			port = 5432
+		}
+		if tunnel != nil {
+			remoteAddr := fmt.Sprintf("%s:%d", host, port)
+			localPort, closeTunnel, err := tunnel.ForwardLocal(remoteAddr)
 			if err != nil {
 				return fmt.Errorf("failed to forward ssh tunnel: %w", err)
 			}
@@ -1320,8 +1403,8 @@ func (d *PostgresDriver) DumpDatabaseToPath(ctx context.Context, version, target
 		args := []string{
 			"-h", host,
 			"-p", fmt.Sprintf("%d", port),
-			"-U", d.cfg.User,
-			"-d", d.cfg.Database,
+			"-U", cfg.User,
+			"-d", cfg.Database,
 			"-F", "c",
 			"-b",
 			"-v",
@@ -1334,9 +1417,9 @@ func (d *PostgresDriver) DumpDatabaseToPath(ctx context.Context, version, target
 			args = append(args, "-O")
 		}
 
-		domain.ReportProgress(ctx, fmt.Sprintf("Starting local pg_dump for %s via %s...", d.cfg.Database, pgDumpPath))
+		domain.ReportProgress(ctx, fmt.Sprintf("Starting local pg_dump for %s via %s...", cfg.Database, pgDumpPath))
 		cmd := exec.CommandContext(ctx, pgDumpPath, args...)
-		cmd.Env = append(os.Environ(), fmt.Sprintf("PGPASSWORD=%s", d.cfg.Password))
+		cmd.Env = append(os.Environ(), fmt.Sprintf("PGPASSWORD=%s", cfg.Password))
 
 		stderr, err := cmd.StderrPipe()
 		if err == nil {
@@ -1360,22 +1443,22 @@ func (d *PostgresDriver) DumpDatabaseToPath(ctx context.Context, version, target
 
 	// Plain SQL / GZIP Dump Format
 	// 1. Remote SSH Streaming Dump
-	if d.tunnel != nil && d.tunnel.HasRemoteCommand(ctx, "pg_dump") {
+	if tunnel != nil && tunnel.HasRemoteCommand(ctx, "pg_dump") {
 		domain.ReportProgress(ctx, "Discovered native pg_dump on remote server. Initiating remote stream (SQL format)...")
-		remoteHost := d.cfg.Host
+		remoteHost := cfg.Host
 		if remoteHost == "" {
 			remoteHost = "127.0.0.1"
 		}
-		remotePort := d.cfg.Port
+		remotePort := cfg.Port
 		if remotePort <= 0 {
 			remotePort = 5432
 		}
 		remoteArgs := []string{
 			"pg_dump",
-			"-h", remoteHost,
+			"-h", shellQuotePG(remoteHost),
 			"-p", fmt.Sprintf("%d", remotePort),
-			"-U", d.cfg.User,
-			"-d", d.cfg.Database,
+			"-U", shellQuotePG(cfg.User),
+			"-d", shellQuotePG(cfg.Database),
 			"-F", "p",
 			"-v",
 		}
@@ -1392,9 +1475,8 @@ func (d *PostgresDriver) DumpDatabaseToPath(ctx context.Context, version, target
 			remoteArgs = append(remoteArgs, "-s")
 		}
 		remoteCmdStr := strings.Join(remoteArgs, " ")
-		if d.cfg.Password != "" {
-			escapedPwd := strings.ReplaceAll(d.cfg.Password, "'", "'\\''")
-			remoteCmdStr = fmt.Sprintf("PGPASSWORD='%s' %s", escapedPwd, remoteCmdStr)
+		if cfg.Password != "" {
+			remoteCmdStr = fmt.Sprintf("PGPASSWORD=%s %s", shellQuotePG(cfg.Password), remoteCmdStr)
 		}
 		if compress {
 			remoteCmdStr = fmt.Sprintf("%s | gzip -c", remoteCmdStr)
@@ -1407,7 +1489,7 @@ func (d *PostgresDriver) DumpDatabaseToPath(ctx context.Context, version, target
 		defer outFile.Close()
 
 		domain.ReportProgress(ctx, "Executing remote pg_dump stream...")
-		err = d.tunnel.StreamRemoteCommand(ctx, remoteCmdStr, outFile, func(bytesWritten, speedBytesPerSec int64) {
+		err = tunnel.StreamRemoteCommand(ctx, remoteCmdStr, outFile, func(bytesWritten, speedBytesPerSec int64) {
 			domain.ReportProgress(ctx, fmt.Sprintf("Streaming from remote: %s (%s/s)", formatBytes(bytesWritten), formatBytes(speedBytesPerSec)))
 		})
 		if err == nil {
@@ -1422,11 +1504,14 @@ func (d *PostgresDriver) DumpDatabaseToPath(ctx context.Context, version, target
 	// 2. Local pg_dump CLI fallback
 	if pgDumpPath, err := locatePostgresBinary("pg_dump", version); err == nil {
 		domain.ReportProgress(ctx, fmt.Sprintf("Starting local native pg_dump via %s...", pgDumpPath))
-		host := d.cfg.Host
-		port := d.cfg.Port
-		if d.tunnel != nil {
-			remoteAddr := fmt.Sprintf("%s:%d", d.cfg.Host, d.cfg.Port)
-			localPort, closeTunnel, err := d.tunnel.ForwardLocal(remoteAddr)
+		host := cfg.Host
+		port := cfg.Port
+		if port <= 0 {
+			port = 5432
+		}
+		if tunnel != nil {
+			remoteAddr := fmt.Sprintf("%s:%d", host, port)
+			localPort, closeTunnel, err := tunnel.ForwardLocal(remoteAddr)
 			if err == nil {
 				defer closeTunnel()
 				host = "127.0.0.1"
@@ -1437,8 +1522,8 @@ func (d *PostgresDriver) DumpDatabaseToPath(ctx context.Context, version, target
 		args := []string{
 			"-h", host,
 			"-p", fmt.Sprintf("%d", port),
-			"-U", d.cfg.User,
-			"-d", d.cfg.Database,
+			"-U", cfg.User,
+			"-d", cfg.Database,
 			"-F", "p",
 			"-v",
 		}
@@ -1469,7 +1554,7 @@ func (d *PostgresDriver) DumpDatabaseToPath(ctx context.Context, version, target
 		}
 
 		cmd := exec.CommandContext(ctx, pgDumpPath, args...)
-		cmd.Env = append(os.Environ(), fmt.Sprintf("PGPASSWORD=%s", d.cfg.Password))
+		cmd.Env = append(os.Environ(), fmt.Sprintf("PGPASSWORD=%s", cfg.Password))
 		cmd.Stdout = outWriter
 
 		stderr, pipeErr := cmd.StderrPipe()
@@ -1711,9 +1796,11 @@ func (d *PostgresDriver) streamPGDumpToFile(ctx context.Context, targetPath stri
 						batchCount := 0
 						const maxRowsPerInsert = 500
 
+						var rowScanErr error
 						for dataRows.Next() {
 							vals, err := dataRows.Values()
 							if err != nil {
+								rowScanErr = err
 								break
 							}
 							valStrs := make([]string, len(vals))
@@ -1737,7 +1824,13 @@ func (d *PostgresDriver) streamPGDumpToFile(ctx context.Context, targetPath stri
 								batchCount = 0
 							}
 						}
+						if rowScanErr == nil {
+							rowScanErr = dataRows.Err()
+						}
 						dataRows.Close()
+						if rowScanErr != nil {
+							return fmt.Errorf("failed dumping data from %s.%s: %w", schema, tableName, rowScanErr)
+						}
 
 						if batchCount > 0 {
 							_, _ = bw.WriteString(";\n")
@@ -1777,9 +1870,13 @@ func (d *PostgresDriver) streamPGDumpToFile(ctx context.Context, targetPath stri
 	}
 
 	_, _ = bw.WriteString("COMMIT;\n")
-	_ = bw.Flush()
+	if err := bw.Flush(); err != nil {
+		return fmt.Errorf("failed flushing dump buffer: %w", err)
+	}
 	if gw != nil {
-		_ = gw.Close()
+		if err := gw.Close(); err != nil {
+			return fmt.Errorf("failed finalizing gzip dump: %w", err)
+		}
 	}
 
 	domain.ReportProgress(ctx, fmt.Sprintf("SQL dump completed successfully: %s", targetPath))
@@ -1823,7 +1920,9 @@ func locatePostgresBinary(binaryName, version string) (string, error) {
 
 func (d *PostgresDriver) RestoreDatabaseCustom(ctx context.Context, version, base64Content string, clean, noOwner bool) (string, error) {
 	d.mu.RLock()
-	defer d.mu.RUnlock()
+	cfg := d.cfg
+	tunnel := d.tunnel
+	d.mu.RUnlock()
 
 	pgRestorePath, err := locatePostgresBinary("pg_restore", version)
 	if err != nil {
@@ -1848,11 +1947,14 @@ func (d *PostgresDriver) RestoreDatabaseCustom(ctx context.Context, version, bas
 	}
 	tempFile.Close()
 
-	host := d.cfg.Host
-	port := d.cfg.Port
-	if d.tunnel != nil {
-		remoteAddr := fmt.Sprintf("%s:%d", d.cfg.Host, d.cfg.Port)
-		localPort, closeTunnel, err := d.tunnel.ForwardLocal(remoteAddr)
+	host := cfg.Host
+	port := cfg.Port
+	if port <= 0 {
+		port = 5432
+	}
+	if tunnel != nil {
+		remoteAddr := fmt.Sprintf("%s:%d", host, port)
+		localPort, closeTunnel, err := tunnel.ForwardLocal(remoteAddr)
 		if err != nil {
 			return "", fmt.Errorf("failed to forward ssh tunnel: %w", err)
 		}
@@ -1864,8 +1966,9 @@ func (d *PostgresDriver) RestoreDatabaseCustom(ctx context.Context, version, bas
 	args := []string{
 		"-h", host,
 		"-p", fmt.Sprintf("%d", port),
-		"-U", d.cfg.User,
-		"-d", d.cfg.Database,
+		"-U", cfg.User,
+		"-d", cfg.Database,
+		"--exit-on-error",
 		"-v",
 	}
 	if clean {
@@ -1876,11 +1979,10 @@ func (d *PostgresDriver) RestoreDatabaseCustom(ctx context.Context, version, bas
 	}
 	args = append(args, tempFilePath)
 
-
-	domain.ReportProgress(ctx, fmt.Sprintf("Starting pg_restore for %s via %s...", d.cfg.Database, pgRestorePath))
+	domain.ReportProgress(ctx, fmt.Sprintf("Starting pg_restore for %s via %s...", cfg.Database, pgRestorePath))
 
 	cmd := exec.CommandContext(ctx, pgRestorePath, args...)
-	cmd.Env = append(os.Environ(), fmt.Sprintf("PGPASSWORD=%s", d.cfg.Password))
+	cmd.Env = append(os.Environ(), fmt.Sprintf("PGPASSWORD=%s", cfg.Password))
 
 	stderr, err := cmd.StderrPipe()
 	if err == nil {
@@ -1899,8 +2001,7 @@ func (d *PostgresDriver) RestoreDatabaseCustom(ctx context.Context, version, bas
 		return "", fmt.Errorf("failed to start pg_restore: %w", err)
 	}
 
-	err = cmd.Wait()
-	if err != nil && !strings.Contains(err.Error(), "exit status 1") {
+	if err := cmd.Wait(); err != nil {
 		return "", fmt.Errorf("pg_restore failed: %w", err)
 	}
 
@@ -1908,8 +2009,8 @@ func (d *PostgresDriver) RestoreDatabaseCustom(ctx context.Context, version, bas
 	return "pg_restore completed successfully.", nil
 }
 
-func (d *PostgresDriver) execPGSQLStream(ctx context.Context, reader io.Reader) error {
-	conn, err := d.pool.Acquire(ctx)
+func (d *PostgresDriver) execPGSQLStream(ctx context.Context, pool *pgxpool.Pool, reader io.Reader) error {
+	conn, err := pool.Acquire(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to acquire postgres connection: %w", err)
 	}
@@ -1926,6 +2027,7 @@ func (d *PostgresDriver) execPGSQLStream(ctx context.Context, reader io.Reader) 
 	}()
 
 	splitter := sqlutil.NewStatementSplitter(reader)
+	splitter.SetPostgresMode(true)
 	executed := 0
 	lastProgress := time.Now()
 
@@ -1951,12 +2053,37 @@ func (d *PostgresDriver) execPGSQLStream(ctx context.Context, reader io.Reader) 
 			continue
 		}
 
-		if _, err := tx.Exec(ctx, trimmed); err != nil {
-			preview := trimmed
-			if len(preview) > 120 {
-				preview = preview[:120] + "..."
+		isNonTx := strings.HasPrefix(upper, "CREATE DATABASE ") ||
+			strings.HasPrefix(upper, "DROP DATABASE ") ||
+			strings.HasPrefix(upper, "VACUUM") ||
+			strings.Contains(upper, "CONCURRENTLY")
+
+		if isNonTx {
+			if tx != nil {
+				if err := tx.Commit(ctx); err != nil {
+					return fmt.Errorf("failed to commit transaction before non-tx statement %d: %w", executed+1, err)
+				}
+				tx = nil
 			}
-			return fmt.Errorf("error at statement %d (%s): %w", executed+1, preview, err)
+			if _, err := conn.Exec(ctx, trimmed); err != nil {
+				preview := trimmed
+				if len(preview) > 120 {
+					preview = preview[:120] + "..."
+				}
+				return fmt.Errorf("error at statement %d (%s): %w", executed+1, preview, err)
+			}
+			tx, err = conn.Begin(ctx)
+			if err != nil {
+				return fmt.Errorf("failed to resume postgres restore transaction: %w", err)
+			}
+		} else {
+			if _, err := tx.Exec(ctx, trimmed); err != nil {
+				preview := trimmed
+				if len(preview) > 120 {
+					preview = preview[:120] + "..."
+				}
+				return fmt.Errorf("error at statement %d (%s): %w", executed+1, preview, err)
+			}
 		}
 		executed++
 
@@ -1966,45 +2093,51 @@ func (d *PostgresDriver) execPGSQLStream(ctx context.Context, reader io.Reader) 
 		}
 	}
 
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("failed to commit postgres restore transaction: %w", err)
+	if tx != nil {
+		if err := tx.Commit(ctx); err != nil {
+			return fmt.Errorf("failed to commit postgres restore transaction: %w", err)
+		}
+		tx = nil
 	}
-	tx = nil
 	domain.ReportProgress(ctx, fmt.Sprintf("SQL restore completed: %d statements executed successfully.", executed))
 	return nil
 }
 
 func (d *PostgresDriver) RestoreDatabase(ctx context.Context, version string, sqlContent string) error {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-
-	if d.pool == nil {
-		return fmt.Errorf("postgres connection pool is closed")
+	pool, err := d.getPool()
+	if err != nil {
+		return err
 	}
 
 	domain.ReportProgress(ctx, fmt.Sprintf("Restoring SQL into database %s...", d.cfg.Database))
-	return d.execPGSQLStream(ctx, strings.NewReader(sqlContent))
+	return d.execPGSQLStream(ctx, pool, strings.NewReader(sqlContent))
 }
 
 func (d *PostgresDriver) RestoreDatabaseFromFile(ctx context.Context, version, filePath string) error {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-
-	if d.pool == nil {
-		return fmt.Errorf("postgres connection pool is closed")
+	pool, err := d.getPool()
+	if err != nil {
+		return err
 	}
 
-	if strings.HasSuffix(filePath, ".dump") {
+	d.mu.RLock()
+	cfg := d.cfg
+	tunnel := d.tunnel
+	d.mu.RUnlock()
+
+	if strings.HasSuffix(strings.ToLower(filePath), ".dump") {
 		pgRestorePath, err := locatePostgresBinary("pg_restore", version)
 		if err != nil {
 			return err
 		}
 
-		host := d.cfg.Host
-		port := d.cfg.Port
-		if d.tunnel != nil {
-			remoteAddr := fmt.Sprintf("%s:%d", d.cfg.Host, d.cfg.Port)
-			localPort, closeTunnel, err := d.tunnel.ForwardLocal(remoteAddr)
+		host := cfg.Host
+		port := cfg.Port
+		if port <= 0 {
+			port = 5432
+		}
+		if tunnel != nil {
+			remoteAddr := fmt.Sprintf("%s:%d", host, port)
+			localPort, closeTunnel, err := tunnel.ForwardLocal(remoteAddr)
 			if err != nil {
 				return fmt.Errorf("failed to forward ssh tunnel: %w", err)
 			}
@@ -2016,8 +2149,9 @@ func (d *PostgresDriver) RestoreDatabaseFromFile(ctx context.Context, version, f
 		args := []string{
 			"-h", host,
 			"-p", fmt.Sprintf("%d", port),
-			"-U", d.cfg.User,
-			"-d", d.cfg.Database,
+			"-U", cfg.User,
+			"-d", cfg.Database,
+			"--exit-on-error",
 			"-v",
 			"-c", "--if-exists",
 			"-O", "-x",
@@ -2026,7 +2160,7 @@ func (d *PostgresDriver) RestoreDatabaseFromFile(ctx context.Context, version, f
 
 		domain.ReportProgress(ctx, fmt.Sprintf("Starting direct pg_restore from %s via %s...", filePath, pgRestorePath))
 		cmd := exec.CommandContext(ctx, pgRestorePath, args...)
-		cmd.Env = append(os.Environ(), fmt.Sprintf("PGPASSWORD=%s", d.cfg.Password))
+		cmd.Env = append(os.Environ(), fmt.Sprintf("PGPASSWORD=%s", cfg.Password))
 
 		stderr, err := cmd.StderrPipe()
 		if err == nil {
@@ -2045,8 +2179,7 @@ func (d *PostgresDriver) RestoreDatabaseFromFile(ctx context.Context, version, f
 			return fmt.Errorf("failed to start pg_restore: %w", err)
 		}
 
-		err = cmd.Wait()
-		if err != nil && !strings.Contains(err.Error(), "exit status 1") {
+		if err := cmd.Wait(); err != nil {
 			return fmt.Errorf("pg_restore failed: %w", err)
 		}
 
@@ -2062,7 +2195,7 @@ func (d *PostgresDriver) RestoreDatabaseFromFile(ctx context.Context, version, f
 	defer file.Close()
 
 	var reader io.Reader = file
-	if strings.HasSuffix(filePath, ".gz") {
+	if strings.HasSuffix(strings.ToLower(filePath), ".gz") {
 		gr, err := gzip.NewReader(file)
 		if err != nil {
 			return fmt.Errorf("failed to decompress gzip file: %w", err)
@@ -2071,8 +2204,8 @@ func (d *PostgresDriver) RestoreDatabaseFromFile(ctx context.Context, version, f
 		reader = gr
 	}
 
-	domain.ReportProgress(ctx, fmt.Sprintf("Executing streaming SQL restore into database %s...", d.cfg.Database))
-	return d.execPGSQLStream(ctx, reader)
+	domain.ReportProgress(ctx, fmt.Sprintf("Executing streaming SQL restore into database %s...", cfg.Database))
+	return d.execPGSQLStream(ctx, pool, reader)
 }
 
 

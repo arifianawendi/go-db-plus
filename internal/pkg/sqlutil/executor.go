@@ -17,7 +17,7 @@ func SanitizeStatement(stmt string) string {
 	if !strings.Contains(stmt, " UTC") && !strings.Contains(stmt, "+0000") {
 		return stmt
 	}
-	for goTimestampRegex.MatchString(stmt) {
+	for i := 0; i < 2 && goTimestampRegex.MatchString(stmt); i++ {
 		stmt = goTimestampRegex.ReplaceAllString(stmt, "$1'$2'$3")
 	}
 	return stmt
@@ -98,6 +98,7 @@ func ExecuteStream(ctx context.Context, db Execer, reader io.Reader, progressFn 
 			strings.HasPrefix(upper, "LOCK ") ||
 			strings.HasPrefix(upper, "UNLOCK ") ||
 			strings.HasPrefix(upper, "SET ") ||
+			strings.HasPrefix(trimmed, "/*!") ||
 			len(trimmed) > maxBatchBytes/2
 
 		if isDDL {

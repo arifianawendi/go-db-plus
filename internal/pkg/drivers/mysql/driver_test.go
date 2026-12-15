@@ -154,3 +154,36 @@ func TestLocateMySQLBinary(t *testing.T) {
 	}
 }
 
+func TestMySQLPreviewSQLNullWhereAndJSON(t *testing.T) {
+	d := &MySQLDriver{}
+	ctx := context.Background()
+
+	stmts, err := d.PreviewSQL(ctx, []domain.RowMutation{
+		{
+			Type:        domain.MutationUpdate,
+			Table:       "events",
+			Schema:      "mydb",
+			PrimaryKeys: map[string]interface{}{"id": 5, "note": nil},
+			Values:      map[string]interface{}{"meta": map[string]interface{}{"ok": true}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("PreviewSQL failed: %v", err)
+	}
+	if stmts[0] != "UPDATE `mydb`.`events` SET `meta` = '{\"ok\":true}' WHERE `id` = 5 AND `note` IS NULL;" {
+		t.Errorf("Unexpected MySQL UPDATE with NULL/JSON: %s", stmts[0])
+	}
+
+	_, err = d.PreviewSQL(ctx, []domain.RowMutation{
+		{
+			Type:        domain.MutationUpdate,
+			Table:       "events",
+			PrimaryKeys: map[string]interface{}{"id": 5},
+			Values:      map[string]interface{}{},
+		},
+	})
+	if err == nil {
+		t.Fatalf("Expected error for empty MySQL UPDATE values, got nil")
+	}
+}
+

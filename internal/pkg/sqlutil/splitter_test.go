@@ -4,6 +4,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestStatementSplitter(t *testing.T) {
@@ -121,6 +122,73 @@ SELECT $1;
 	}
 	if stmts[2] != "SELECT $1" {
 		t.Errorf("expected 'SELECT $1', got: %s", stmts[2])
+	}
+}
+
+func TestStatementSplitterLargeStatementPerformance(t *testing.T) {
+	// Simulate ~2 MB extended INSERT statement (like mysqldump)
+	chunk := "(1, 'some; text with ''quotes''', 'another value'),"
+	var sb strings.Builder
+	sb.WriteString("INSERT INTO `big_table` VALUES ")
+	for i := 0; i < 40000; i++ {
+		sb.WriteString(chunk)
+	}
+	sb.WriteString("(2, 'last', 'row');\nSELECT 1;")
+
+	start := time.Now()
+	splitter := NewStatementSplitter(strings.NewReader(sb.String()))
+	var count int
+	for {
+		_, err := splitter.NextStatement()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		count++
+	}
+	elapsed := time.Since(start)
+	if count != 2 {
+		t.Fatalf("expected 2 statements, got %d", count)
+	}
+	if elapsed > 1*time.Second {
+		t.Fatalf("StatementSplitter took too long (%v) on ~2MB statement — possible O(N^2) regression", elapsed)
+	}
+}
+
+func TestStatementSplitterPostgresMode(t *testing.T) {
+	pgSQL := `
+SELECT data #>> '{user,name}' FROM logs WHERE path = 'C:\temp\';
+CREATE FUNCTION fn_with_comments() RETURNS void AS $$
+BEGIN
+    -- comment inside dollar quote; should not break
+    /* another ; comment */
+    PERFORM data #> '{a,b}';
+END;
+$$ LANGUAGE plpgsql;
+`
+	splitter := NewStatementSplitter(strings.NewReader(pgSQL))
+	splitter.SetPostgresMode(true)
+	var stmts []string
+	for {
+		s, err := splitter.NextStatement()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		stmts = append(stmts, s)
+	}
+	if len(stmts) != 2 {
+		t.Fatalf("expected 2 statements, got %d:\n%s", len(stmts), strings.Join(stmts, "\n---\n"))
+	}
+	if !strings.Contains(stmts[0], "#>> '{user,name}'") || !strings.Contains(stmts[0], `'C:\temp\'`) {
+		t.Errorf("unexpected statement 0: %s", stmts[0])
+	}
+	if !strings.Contains(stmts[1], "-- comment inside dollar quote;") || !strings.Contains(stmts[1], "PERFORM data #> '{a,b}';") {
+		t.Errorf("unexpected statement 1: %s", stmts[1])
 	}
 }
 

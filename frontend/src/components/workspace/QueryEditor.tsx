@@ -78,12 +78,13 @@ export const QueryEditor: React.FC<Props> = ({
   const [contextMenu, setContextMenu] = useState<ContextMenuPosition | null>(null);
   const selectAllCheckboxRef = useRef<HTMLInputElement>(null);
 
-  // Staged deletions for query results (row indices marked for deletion)
-  const [deletedRowIndices, setDeletedRowIndices] = useState<Set<number>>(new Set());
+  // Staged deletions per result tab: tabIdx -> Set<rowIdx>
+  const [deletedRowsByTab, setDeletedRowsByTab] = useState<Map<number, Set<number>>>(new Map());
+  const [executedQuery, setExecutedQuery] = useState<string>(initialQuery);
 
   // Editable query results state
-  // key: `${tabIdx}_${rowIdx}_${colName}` -> { originalVal, newVal, rowIdx, colName }
-  const [editedCells, setEditedCells] = useState<Map<string, { originalVal: any; newVal: any; rowIdx: number; colName: string }>>(new Map());
+  // key: `${tabIdx}_${rowIdx}_${colName}` -> { tabIdx, originalVal, newVal, rowIdx, colName }
+  const [editedCells, setEditedCells] = useState<Map<string, { tabIdx: number; originalVal: any; newVal: any; rowIdx: number; colName: string }>>(new Map());
   const [editingCell, setEditingCell] = useState<{ rowIdx: number; colName: string } | null>(null);
   const [cellEditValue, setCellEditValue] = useState<string>('');
   const [isCommittingEdits, setIsCommittingEdits] = useState(false);
@@ -112,20 +113,28 @@ export const QueryEditor: React.FC<Props> = ({
     if (!code.trim() || isRunning) return;
     setIsRunning(true);
     setEditedCells(new Map());
-    setDeletedRowIndices(new Set());
+    setDeletedRowsByTab(new Map());
     setEditingCell(null);
     setEditSuccessMsg(null);
 
     let queryToRun = code;
     if (defaultLimit !== 'none') {
       const trimmed = code.trim();
-      // Check if statement is a SELECT / WITH and does NOT already have a LIMIT clause
-      const isSelect = /^(\/\*[\s\S]*?\*\/|--.*[\r\n]+)*\s*(SELECT|WITH)\b/i.test(trimmed);
-      const hasLimit = /\bLIMIT\s+\d+/i.test(trimmed);
-      if (isSelect && !hasLimit) {
+      const withoutComments = trimmed
+        .replace(/\/\*[\s\S]*?\*\//g, '')
+        .replace(/--.*$/gm, '')
+        .trim();
+      const semiStripped = withoutComments.replace(/;+\s*$/, '');
+      const hasMultipleStatements = /;(?=(?:[^']*'[^']*')*[^']*$)/.test(semiStripped);
+      const isSelect = /^(SELECT|WITH)\b/i.test(withoutComments) && !/\b(INSERT|UPDATE|DELETE|MERGE)\b/i.test(withoutComments.replace(/^\s*WITH\b[\s\S]*?\)\s*/i, ''));
+      const hasOuterLimitOrLock = /\b(LIMIT\s+(?:\d+|ALL|\$\d+|\?)|FETCH\s+(?:FIRST|NEXT)\b|FOR\s+(?:UPDATE|SHARE|NO\s+KEY\s+UPDATE|KEY\s+SHARE)|LOCK\s+IN\s+SHARE\s+MODE|INTO\s+OUTFILE)\b(?=(?:[^()]*\([^()]*\))*[^()]*$)/i.test(semiStripped);
+      const hasTrailingComment = /--[^\n]*$/.test(trimmed);
+      if (!hasMultipleStatements && isSelect && !hasOuterLimitOrLock && !hasTrailingComment) {
         queryToRun = trimmed.replace(/;?\s*$/, ` LIMIT ${defaultLimit};`);
       }
     }
+
+    setExecutedQuery(queryToRun);
 
     try {
       const res = await QueryHandler.ExecuteQuery(session.sessionId, queryToRun);
@@ -158,19 +167,34 @@ export const QueryEditor: React.FC<Props> = ({
   };
 
   const activeResult = results[activeResultTab];
+  const deletedRowIndices = useMemo(
+    () => deletedRowsByTab.get(activeResultTab) ?? new Set<number>(),
+    [deletedRowsByTab, activeResultTab]
+  );
+  const activeTabEditCount = useMemo(() => {
+    let count = 0;
+    editedCells.forEach(item => {
+      if (item.tabIdx === activeResultTab) count++;
+    });
+    return count;
+  }, [editedCells, activeResultTab]);
   const selectedRow = lastSelectedRowIdx !== null && activeResult?.rows ? activeResult.rows[lastSelectedRowIdx] : null;
   const inspectorColumns = useMemo(() => {
     return activeResult?.columns ? activeResult.columns.map(c => c.name) : [];
   }, [activeResult]);
 
-  // Intelligently detect target table and schema from SQL code, including aliases (e.g. SELECT b.* FROM a JOIN b)
-  const detectTargetTableInfo = (): { schema?: string; table: string } | null => {
-    if (!code) return null;
+  // Intelligently detect target table and schema from executed SQL statement for activeResultTab
+  const detectTargetTableInfo = (tabIdx = activeResultTab): { schema?: string; table: string } | null => {
+    const sourceSql = executedQuery || code;
+    if (!sourceSql) return null;
 
-    const cleanSql = code
+    const cleanSqlFull = sourceSql
       .replace(/--.*$/gm, '')
       .replace(/\/\*[\s\S]*?\*\//g, '')
       .trim();
+
+    const stmts = cleanSqlFull.split(/;(?=(?:[^']*'[^']*')*[^']*$)/).map(s => s.trim()).filter(Boolean);
+    const cleanSql = stmts[tabIdx] || stmts[0] || cleanSqlFull;
 
     // 1. Check for SELECT <alias>.* pattern, e.g. SELECT b.* or SELECT "b".*
     const aliasMatch = cleanSql.match(/SELECT\s+(?:DISTINCT\s+)?["`]?([a-zA-Z0-9_]+)["`]?\.\*/i);
@@ -184,8 +208,9 @@ export const QueryEditor: React.FC<Props> = ({
 
     const RESERVED_WORDS = new Set([
       'ON', 'WHERE', 'LEFT', 'RIGHT', 'INNER', 'OUTER', 'CROSS', 'JOIN',
-      'NATURAL', 'GROUP', 'ORDER', 'LIMIT', 'HAVING', 'WINDOW', 'UNION',
-      'SET', 'SELECT', 'FROM', 'AND', 'OR', 'NOT', 'AS', 'BY'
+      'NATURAL', 'GROUP', 'ORDER', 'LIMIT', 'OFFSET', 'FETCH', 'FOR',
+      'HAVING', 'WINDOW', 'UNION', 'SET', 'SELECT', 'FROM', 'AND', 'OR',
+      'NOT', 'AS', 'BY', 'USING', 'RETURNING', 'VALUES', 'INTO'
     ]);
 
     while ((match = tableRegex.exec(cleanSql)) !== null) {
@@ -258,7 +283,7 @@ export const QueryEditor: React.FC<Props> = ({
       setFkMap(new Map());
       setPrimaryKeyCols([]);
     }
-  }, [activeResult, schema, session.sessionId, session.driver, session.schema, session.database, code]);
+  }, [activeResult, activeResultTab, executedQuery, schema, session.sessionId, session.driver, session.schema, session.database]);
 
   // Inline cell edit handlers
   const handleStartCellEdit = (rowIdx: number, colName: string, currentVal: any) => {
@@ -277,20 +302,29 @@ export const QueryEditor: React.FC<Props> = ({
     const row = activeResult.rows[rowIdx];
     if (!row) return;
 
-    const originalVal = row[colName];
+    const key = `${activeResultTab}_${rowIdx}_${colName}`;
+    const existingEdit = editedCells.get(key);
+    const originalVal = existingEdit ? existingEdit.originalVal : row[colName];
+
     if (String(originalVal ?? '') === cellEditValue) {
+      if (existingEdit) {
+        setEditedCells(prev => {
+          const copy = new Map(prev);
+          copy.delete(key);
+          return copy;
+        });
+        row[colName] = originalVal;
+      }
       setEditingCell(null);
       return;
     }
 
-    const key = `${activeResultTab}_${rowIdx}_${colName}`;
     setEditedCells(prev => {
       const copy = new Map(prev);
-      copy.set(key, { originalVal, newVal: cellEditValue, rowIdx, colName });
+      copy.set(key, { tabIdx: activeResultTab, originalVal, newVal: cellEditValue, rowIdx, colName });
       return copy;
     });
 
-    // Update cell value in local row
     row[colName] = cellEditValue;
     setEditingCell(null);
   };
@@ -317,11 +351,13 @@ export const QueryEditor: React.FC<Props> = ({
     const row = activeResult.rows[rowIdx];
     if (!row) return;
 
-    const originalVal = row[colName];
     const key = `${activeResultTab}_${rowIdx}_${colName}`;
+    const existingEdit = editedCells.get(key);
+    const originalVal = existingEdit ? existingEdit.originalVal : row[colName];
+
     setEditedCells(prev => {
       const copy = new Map(prev);
-      copy.set(key, { originalVal, newVal, rowIdx, colName });
+      copy.set(key, { tabIdx: activeResultTab, originalVal, newVal, rowIdx, colName });
       return copy;
     });
 
@@ -389,29 +425,31 @@ export const QueryEditor: React.FC<Props> = ({
   // Toggle mark selected rows for deletion
   const handleToggleDeleteSelectedRows = () => {
     if (selectedRowIndices.size === 0 || !activeResult?.rows) return;
-    setDeletedRowIndices(prev => {
-      const next = new Set(prev);
+    setDeletedRowsByTab(prev => {
+      const nextMap = new Map(prev);
+      const nextSet = new Set(nextMap.get(activeResultTab) ?? []);
       const selectedList = Array.from(selectedRowIndices);
-      const allAlreadyMarked = selectedList.every(idx => next.has(idx));
+      const allAlreadyMarked = selectedList.every(idx => nextSet.has(idx));
       selectedList.forEach(idx => {
         if (allAlreadyMarked) {
-          next.delete(idx);
+          nextSet.delete(idx);
         } else {
-          next.add(idx);
+          nextSet.add(idx);
         }
       });
-      return next;
+      nextMap.set(activeResultTab, nextSet);
+      return nextMap;
     });
   };
 
   // Commit edited cells and deleted rows from query result to database
   const handleCommitQueryResultEdits = async () => {
-    if ((editedCells.size === 0 && deletedRowIndices.size === 0) || !activeResult) return;
+    if ((activeTabEditCount === 0 && deletedRowIndices.size === 0) || !activeResult) return;
     setIsCommittingEdits(true);
     setEditSuccessMsg(null);
 
     try {
-      const target = detectTargetTableInfo();
+      const target = detectTargetTableInfo(activeResultTab);
       if (!target || !target.table) {
         alert('Could not determine source table from query to commit changes.');
         setIsCommittingEdits(false);
@@ -424,7 +462,12 @@ export const QueryEditor: React.FC<Props> = ({
       const mutations: domain.RowMutation[] = [];
 
       const buildRowPrimaryKeys = (row: Record<string, any>, rowIdx: number) => {
-        const realPksPresent = primaryKeyCols.length > 0 && primaryKeyCols.every(pk => row[pk] !== undefined);
+        const realPksPresent = primaryKeyCols.length > 0 && primaryKeyCols.every(pk => {
+          const editKey = `${activeResultTab}_${rowIdx}_${pk}`;
+          const orig = editedCells.get(editKey)?.originalVal;
+          const val = orig !== undefined ? orig : row[pk];
+          return val !== undefined && val !== null;
+        });
         if (realPksPresent) {
           const pks: Record<string, any> = {};
           primaryKeyCols.forEach(pk => {
@@ -440,18 +483,19 @@ export const QueryEditor: React.FC<Props> = ({
           activeResult.columns[0]?.name;
 
         const pks: Record<string, any> = {};
-        if (pkCol && row[pkCol] !== undefined) {
+        if (pkCol && row[pkCol] !== undefined && row[pkCol] !== null) {
           const editKey = `${activeResultTab}_${rowIdx}_${pkCol}`;
           const orig = editedCells.get(editKey)?.originalVal;
           pks[pkCol] = orig !== undefined ? orig : row[pkCol];
-        } else {
-          activeResult.columns.forEach(c => {
-            const editKey = `${activeResultTab}_${rowIdx}_${c.name}`;
-            const orig = editedCells.get(editKey)?.originalVal;
-            pks[c.name] = orig !== undefined ? orig : row[c.name];
-          });
+          return { pkCols: [pkCol], pks };
         }
-        return { pkCols: [pkCol || 'id'], pks };
+        const allCols = activeResult.columns.map(c => c.name);
+        allCols.forEach(cName => {
+          const editKey = `${activeResultTab}_${rowIdx}_${cName}`;
+          const orig = editedCells.get(editKey)?.originalVal;
+          pks[cName] = orig !== undefined ? orig : row[cName];
+        });
+        return { pkCols: allCols, pks };
       };
 
       // 1. Process deletes
@@ -475,7 +519,7 @@ export const QueryEditor: React.FC<Props> = ({
       // 2. Process updates (skip if row is deleted)
       const rowEdits = new Map<number, Record<string, any>>();
       editedCells.forEach(item => {
-        if (deletedRowIndices.has(item.rowIdx)) return;
+        if (item.tabIdx !== activeResultTab || deletedRowIndices.has(item.rowIdx)) return;
         const existing = rowEdits.get(item.rowIdx) || {};
         existing[item.colName] = item.newVal;
         rowEdits.set(item.rowIdx, existing);
@@ -516,8 +560,18 @@ export const QueryEditor: React.FC<Props> = ({
         onResultsChange?.(newResults, activeResultTab);
       }
 
-      setDeletedRowIndices(new Set());
-      setEditedCells(new Map());
+      setDeletedRowsByTab(prev => {
+        const next = new Map(prev);
+        next.delete(activeResultTab);
+        return next;
+      });
+      setEditedCells(prev => {
+        const next = new Map<string, { tabIdx: number; originalVal: any; newVal: any; rowIdx: number; colName: string }>();
+        prev.forEach((v, k) => {
+          if (v.tabIdx !== activeResultTab) next.set(k, v);
+        });
+        return next;
+      });
       setSelectedRowIndices(new Set());
       setLastSelectedRowIdx(null);
       setEditSuccessMsg(`Committed ${mutations.length} change(s) to ${targetSchema}.${targetTable}!`);
@@ -530,14 +584,18 @@ export const QueryEditor: React.FC<Props> = ({
   };
 
   const handleDiscardQueryResultEdits = () => {
-    setDeletedRowIndices(new Set());
-    if (editedCells.size === 0 || !activeResult?.rows) return;
+    setDeletedRowsByTab(prev => {
+      const next = new Map(prev);
+      next.delete(activeResultTab);
+      return next;
+    });
+    if (activeTabEditCount === 0 || !activeResult?.rows) return;
     const newResults = results.map((res, idx) => {
       if (idx !== activeResultTab) return res;
       const updatedRows = res.rows.map((row, rIdx) => {
         const copy = { ...row };
         editedCells.forEach(item => {
-          if (item.rowIdx === rIdx) {
+          if (item.tabIdx === activeResultTab && item.rowIdx === rIdx) {
             copy[item.colName] = item.originalVal;
           }
         });
@@ -551,18 +609,25 @@ export const QueryEditor: React.FC<Props> = ({
 
     setResults(newResults);
     onResultsChange?.(newResults, activeResultTab);
-    setEditedCells(new Map());
+    setEditedCells(prev => {
+      const next = new Map<string, { tabIdx: number; originalVal: any; newVal: any; rowIdx: number; colName: string }>();
+      prev.forEach((v, k) => {
+        if (v.tabIdx !== activeResultTab) next.set(k, v);
+      });
+      return next;
+    });
   };
 
   // Global shortcuts for QueryEditor (Delete row, Cmd+S, Cmd+L)
+  const keyDownHandlerRef = useRef<(e: KeyboardEvent) => void>(() => {});
   useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
+    keyDownHandlerRef.current = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName?.toLowerCase();
       const isInput = tag === 'input' || tag === 'textarea' || (e.target as HTMLElement)?.isContentEditable;
       const isCodeMirror = (e.target as HTMLElement)?.closest('.cm-editor');
 
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
-        if (editedCells.size > 0 || deletedRowIndices.size > 0) {
+        if (activeTabEditCount > 0 || deletedRowIndices.size > 0) {
           e.preventDefault();
           e.stopPropagation();
           handleCommitQueryResultEdits();
@@ -581,9 +646,13 @@ export const QueryEditor: React.FC<Props> = ({
         handleBeautify();
       }
     };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [editedCells, deletedRowIndices, selectedRowIndices, activeResult, code]);
+  });
+
+  useEffect(() => {
+    const listener = (e: KeyboardEvent) => keyDownHandlerRef.current(e);
+    window.addEventListener('keydown', listener);
+    return () => window.removeEventListener('keydown', listener);
+  }, []);
 
   const handleExecuteRef = useRef(handleExecute);
   useEffect(() => {
@@ -804,6 +873,7 @@ export const QueryEditor: React.FC<Props> = ({
                     setActiveResultTab(idx);
                     setSelectedRowIndices(new Set());
                     setLastSelectedRowIdx(null);
+                    setEditingCell(null);
                     onResultsChange?.(results, idx);
                   }}
                   className={`py-2 px-3 text-xs font-medium border-b-2 transition flex items-center space-x-2 ${
@@ -857,7 +927,7 @@ export const QueryEditor: React.FC<Props> = ({
                 </button>
               )}
 
-              {(editedCells.size > 0 || deletedRowIndices.size > 0) && (
+              {(activeTabEditCount > 0 || deletedRowIndices.size > 0) && (
                 <div className="flex items-center space-x-1 bg-amber-500/10 border border-amber-500/30 rounded-lg p-0.5">
                   <button
                     onClick={handleCommitQueryResultEdits}
@@ -866,7 +936,7 @@ export const QueryEditor: React.FC<Props> = ({
                     title="Save changes to database (Cmd+S)"
                   >
                     <Save className="w-3.5 h-3.5" />
-                    <span>Save ({editedCells.size + deletedRowIndices.size})</span>
+                    <span>Save ({activeTabEditCount + deletedRowIndices.size})</span>
                   </button>
                   <button
                     onClick={handleDiscardQueryResultEdits}

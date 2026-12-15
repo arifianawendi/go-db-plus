@@ -307,12 +307,12 @@ export const Workspace: React.FC<Props> = ({
     setTabContextMenu(null);
   };
 
-  // Stage changes from grid
+  // Stage changes from grid (scoped by schema + table + primaryKeys)
   const handleStageChange = (mutations: domain.RowMutation[]) => {
     setStagedMutations(prev => {
       const copy = new Map(prev);
       mutations.forEach(m => {
-        const key = `${m.table}::${JSON.stringify(m.primaryKeys)}`;
+        const key = `${m.schema || ''}::${m.table}::${JSON.stringify(m.primaryKeys)}`;
         if (m.type === 'clean') {
           copy.delete(key);
         } else {
@@ -321,6 +321,20 @@ export const Workspace: React.FC<Props> = ({
       });
       return copy;
     });
+  };
+
+  // Clear staged mutations for a single table (used by Cancel in DataGrid)
+  const handleClearTableStaging = (tableSchema: string, tableName: string) => {
+    setStagedMutations(prev => {
+      const copy = new Map(prev);
+      copy.forEach((m, key) => {
+        if ((m.schema || '') === (tableSchema || '') && m.table === tableName) {
+          copy.delete(key);
+        }
+      });
+      return copy;
+    });
+    showToast(`Pending changes discarded for ${tableName}`);
   };
 
   // Trigger Preview SQL modal
@@ -625,7 +639,7 @@ export const Workspace: React.FC<Props> = ({
                 stagedRows={stagedMutations}
                 initialFilter={activeTab.initialFilter}
                 onStageChange={handleStageChange}
-                onClearTableStaging={() => {}}
+                onClearTableStaging={() => handleClearTableStaging(activeTab.schema, activeTab.tableName!)}
                 onCommit={handleOpenPreview}
                 onDiscard={handleDiscard}
                 onTableRenamed={handleTableRenamed}
