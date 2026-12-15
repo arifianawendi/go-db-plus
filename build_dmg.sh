@@ -18,7 +18,11 @@ cp -R "${BIN_DIR}/${APP_NAME}.app" "${STAGING_DIR}/"
 ln -s /Applications "${STAGING_DIR}/Applications"
 
 echo "==> Creating DMG installer..."
-hdiutil create -volname "${APP_NAME}" -srcfolder "${STAGING_DIR}" -ov -format UDZO "${DMG_PATH}"
+if diskutil image create from --help >/dev/null 2>&1; then
+  diskutil image create from --volumeName "${APP_NAME}" --format UDZO "${STAGING_DIR}" "${DMG_PATH}"
+else
+  hdiutil create -volname "${APP_NAME}" -srcfolder "${STAGING_DIR}" -ov -format UDZO "${DMG_PATH}"
+fi
 
 rm -rf "${STAGING_DIR}"
 
